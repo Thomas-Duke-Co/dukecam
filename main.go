@@ -38,6 +38,7 @@ type App struct {
 	config     Config
 	db         *DB
 	fyxt       *FyxtClient
+	fyxtApp    *fyxtAppClient
 	propertyOS *PropertyOSClient
 	posDB      *POSDB
 	thumbs     *ThumbQueue
@@ -255,6 +256,12 @@ func main() {
 	if !fyxt.IsConfigured() {
 		log.Println("WARNING: FYXT_API_KEY not set — inspector list will be unavailable")
 	}
+	fyxtApp := newFyxtAppFromEnv()
+	if !fyxtApp.enabled() {
+		log.Println("WARNING: FYXT_WEB_USER not set — creating work orders is disabled")
+	} else {
+		log.Println("FYXT app API configured for work orders (open API writes are not used)")
+	}
 
 	// PropertyOS DB (read-only) for the capture-page property/unit picker.
 	posDB, err := NewPOSDB(context.Background(), cfg.POSDatabaseURL)
@@ -273,7 +280,7 @@ func main() {
 	thumbs := NewThumbQueue(2, 256)
 	defer thumbs.Shutdown()
 
-	app := &App{config: cfg, db: db, fyxt: fyxt, propertyOS: pos, posDB: posDB, thumbs: thumbs}
+	app := &App{config: cfg, db: db, fyxt: fyxt, fyxtApp: fyxtApp, propertyOS: pos, posDB: posDB, thumbs: thumbs}
 
 	// Echo
 	e := echo.New()
