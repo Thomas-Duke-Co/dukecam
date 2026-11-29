@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -408,79 +406,10 @@ type fyxtCreateJobResponse struct {
 	} `json:"data"`
 }
 
-// postRaw performs an authenticated POST request and returns the raw response body.
-func (fc *FyxtClient) postRaw(ctx context.Context, endpoint string, body interface{}) ([]byte, error) {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return nil, fmt.Errorf("fyxt: marshal body: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fc.baseURL+endpoint, bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("fyxt: build request: %w", err)
-	}
-	req.Header.Set("x-api-key", fc.apiKey)
-	req.Header.Set("x-schema", fc.schema)
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := fc.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fyxt: request %s: %w", endpoint, err)
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("fyxt: read response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("fyxt: %s returned HTTP %d: %s", endpoint, resp.StatusCode, string(raw))
-	}
-	return raw, nil
-}
-
-// CreateWorkOrder creates a new work order (job) in Fyxt from an inspection.
+// CreateWorkOrder used to POST /v1/job on the FYXT open API. That call draws an
+// id from a sequence that is out of step with the jobs table and then upserts,
+// so it overwrites a real work order and returns success. It destroyed jobs
+// 2741 and 2762 on 2026-08-02. Do not send that request. Create the job in FYXT.
 func (fc *FyxtClient) CreateWorkOrder(ctx context.Context, payload WorkOrderPayload) (*WorkOrderResult, error) {
-	if payload.StatusChangedOn == "" {
-		payload.StatusChangedOn = time.Now().UTC().Format(time.RFC3339)
-	}
-	if payload.Status == "" {
-		payload.Status = "New"
-	}
-	if payload.Type == "" {
-		payload.Type = "Regular"
-	}
-	if payload.Responsible == "" {
-		payload.Responsible = "Manager"
-	}
-	if payload.Source == "" {
-		payload.Source = "DukeCam Inspection"
-	}
-
-	raw, err := fc.postRaw(ctx, "/v1/job", payload)
-	if err != nil {
-		return nil, err
-	}
-
-	var result fyxtCreateJobResponse
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return nil, fmt.Errorf("fyxt: decode job response: %w", err)
-	}
-
-	if !result.Status {
-		return nil, fmt.Errorf("fyxt: API rejected work order creation")
-	}
-	if result.Data.FailedCount > 0 || len(result.Data.Errors) > 0 {
-		errMsg := "unknown error"
-		if len(result.Data.Errors) > 0 {
-			errMsg = result.Data.Errors[0]
-		}
-		return nil, fmt.Errorf("fyxt: work order creation failed: %s", errMsg)
-	}
-	if len(result.Data.Records) == 0 {
-		return nil, fmt.Errorf("fyxt: no record returned")
-	}
-
-	log.Printf("Fyxt: created work order #%s", result.Data.Records[0].ID)
-	return &result.Data.Records[0], nil
+	return nil, fmt.Errorf("refusing to create a FYXT job through the open API (POST /v1/job overwrites existing jobs)")
 }
