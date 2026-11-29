@@ -7,6 +7,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,34 @@ func ExtractEXIF(data []byte) EXIFData {
 	}
 
 	return result
+}
+
+// LooksLikeImage reports whether data starts with the signature of an image
+// format a phone or camera uploads (JPEG, PNG, GIF, WebP, BMP, TIFF, or an
+// ISO-BMFF image: HEIC/HEIF/AVIF). It only reads magic bytes, so it is cheap.
+//
+// Guard against clients that post placeholder text as the file: from Aug to
+// Oct 2026 the service worker's background sync read a renamed queue field
+// and uploaded new Blob([undefined]) - the 9 bytes "undefined" - which
+// ProcessUpload then stored raw as a "photo" (12 junk rows).
+func LooksLikeImage(data []byte) bool {
+	if len(data) < 12 {
+		return false
+	}
+	switch http.DetectContentType(data) {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/avif":
+		return true
+	}
+	if bytes.HasPrefix(data, []byte("II*\x00")) || bytes.HasPrefix(data, []byte("MM\x00*")) {
+		return true // TIFF
+	}
+	if string(data[4:8]) == "ftyp" {
+		switch string(data[8:12]) {
+		case "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1", "avif", "avis":
+			return true
+		}
+	}
+	return false
 }
 
 // ProcessUpload inspects an upload without decoding its pixel data.

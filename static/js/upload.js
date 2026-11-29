@@ -475,6 +475,11 @@ function doUpload(item) {
     if (item.workerName) formData.append('worker_name', item.workerName);
     if (item.caption) formData.append('caption', item.caption);
     if (item.tag) formData.append('tag', item.tag);
+    // Property / suite picked in the capture picker: the server stamps the photo so
+    // PropertyOS shows it on that building (and suite). It stays in this project.
+    if (item.buildingId) formData.append('building_id', item.buildingId);
+    if (item.unitId) formData.append('unit_id', item.unitId);
+    if (item.scope) formData.append('scope', item.scope);
     formData.append('batch_id', item.batchId || 'direct');
 
     return new Promise((resolve, reject) => {
@@ -568,6 +573,17 @@ window.addEventListener('offline', () => {
     console.log('[DukeCam] Went offline');
     showToast('Offline — photos will upload when connected', 'error');
 });
+
+// The service worker's 'photo-upload-sync' (Chrome/Android) no longer uploads
+// anything itself — this page is the only uploader. It just wakes us up.
+if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'dukecam-process-queue') {
+            console.log('[DukeCam] Woken by service worker sync');
+            processQueue();
+        }
+    });
+}
 
 // ─── Camera return detection ─────────────────────────────────────
 // Some Android browsers don't fire onchange after camera capture.

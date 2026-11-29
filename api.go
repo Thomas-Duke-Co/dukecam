@@ -63,6 +63,10 @@ func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipa
 	if len(data) == 0 {
 		return nil, http.StatusBadRequest, "empty file"
 	}
+	if !LooksLikeImage(data) {
+		log.Printf("upload rejected: not an image (%d bytes, filename=%q, project=%s)", len(data), file.Filename, project.Slug)
+		return nil, http.StatusUnsupportedMediaType, "file is not an image"
+	}
 
 	// Determine file extension
 	ext := strings.ToLower(filepath.Ext(file.Filename))
@@ -179,6 +183,13 @@ func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipa
 
 // ─── Upload API (JSON response — consumed by upload.js) ──────────
 
+func intOrNil(p *int) string {
+	if p == nil {
+		return "nil"
+	}
+	return strconv.Itoa(*p)
+}
+
 func (a *App) UploadPhoto(c echo.Context) error {
 	ctx := c.Request().Context()
 
@@ -211,10 +222,12 @@ func (a *App) UploadPhoto(c echo.Context) error {
 		}
 	}
 
-	// PropertyOS property/unit tagging (from the capture picker). When a building
-	// is chosen, the photo is routed to that building's DukeCam project (created
-	// on demand) and stamped with building_id/unit_id/scope so PropertyOS surfaces
-	// it on the right building/suite.
+	// PropertyOS property/unit tagging (from the capture picker). The photo is
+	// stamped with building_id/unit_id/scope so PropertyOS surfaces it on the
+	// right building/suite (PropertyOS lists photos by building_id, across
+	// projects). It stays in the project it was shot in; only building-first
+	// uploads (no project_id, native app) are routed to the building's DukeCam
+	// project, created on demand.
 	var buildingID, unitID *int
 	var scope *string
 	if bid, e := strconv.Atoi(c.FormValue("building_id")); e == nil && bid > 0 {
@@ -230,7 +243,7 @@ func (a *App) UploadPhoto(c echo.Context) error {
 			sc = s
 		}
 		scope = &sc
-		if a.posDB != nil {
+		if project == nil && a.posDB != nil {
 			if name, e3 := a.posDB.PropertyName(ctx, bid); e3 == nil && name != "" {
 				if bp, e4 := a.db.GetOrCreateProjectForBuilding(ctx, "", name, nil); e4 == nil {
 					project = bp
@@ -249,7 +262,7 @@ func (a *App) UploadPhoto(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "no file uploaded"})
 	}
 
-	log.Printf("upload: project=%s file=%s worker=%v building=%v unit=%v", project.Slug, file.Filename, workerIDStr, buildingID, unitID)
+	log.Printf("upload: project=%s file=%s worker=%v building=%s unit=%s", project.Slug, file.Filename, workerIDStr, intOrNil(buildingID), intOrNil(unitID))
 
 	photo, status, errMsg := a.storeUploadedPhoto(c, project, file, photoMeta{
 		WorkerID:   workerID,

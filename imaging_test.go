@@ -132,3 +132,29 @@ func TestThumbQueueIgnoresEmptyPath(t *testing.T) {
 	q.Enqueue(makeJPEG(t, 64, 64), "", 80)
 	q.Shutdown()
 }
+
+// LooksLikeImage must accept real image signatures (incl. HEIC) and reject the
+// 9-byte "undefined" that the old service-worker sync posted as a photo.
+func TestLooksLikeImage(t *testing.T) {
+	jpg := makeJPEG(t, 16, 16)
+	heic := append([]byte{0, 0, 0, 0x18}, []byte("ftypheic\x00\x00\x00\x00mif1heic")...)
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00")
+	cases := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"jpeg", jpg, true},
+		{"png", png, true},
+		{"heic", heic, true},
+		{"undefined text", []byte("undefined"), false},
+		{"empty", nil, false},
+		{"pdf", []byte("%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj"), false},
+		{"html", []byte("<!doctype html><html><body>oops</body></html>"), false},
+	}
+	for _, c := range cases {
+		if got := LooksLikeImage(c.data); got != c.want {
+			t.Errorf("%s: LooksLikeImage = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
