@@ -8,7 +8,7 @@
  * - Background Sync API for inspection data + photo uploads
  */
 
-const SW_VERSION = '2.2.0';
+const SW_VERSION = '2.3.0';
 const CACHE_NAME = `dukecam-v${SW_VERSION}`;
 
 // App shell — precached on install. upload.js carries an explicit version
@@ -19,7 +19,7 @@ const PRECACHE_URLS = [
     '/',
     '/static/js/tailwind.js',
     '/static/js/htmx.min.js',
-    '/static/js/upload.js?v=7',
+    '/static/js/upload.js?v=9',
     '/static/js/inspection-offline.js',
     '/static/js/inspection_sync.js',
     '/static/img/tduke-logo.png',
@@ -198,57 +198,21 @@ self.addEventListener('sync', (event) => {
 });
 
 /**
- * Sync pending photo uploads from IndexedDB upload_queue.
+ * Photo uploads are done ONLY by the page (upload.js). This handler used to
+ * drain the upload_queue itself, but it read an old item schema (item.data,
+ * item.filename, item.project, item.worker) while the page stores item.blob,
+ * item.fileName, item.projectId... so it posted new Blob([undefined]) - the 9
+ * bytes "undefined" - tagged to the picked building, and marked the item
+ * 'uploaded' so the page could skip it. Two uploaders on one queue also raced
+ * (12 junk "photos", Aug-Oct 2026). Now it only wakes any open DukeCam page,
+ * which resumes its own queue; a closed page resumes on next open.
  */
 async function doPhotoUploadSync() {
-    const DB_NAME = 'dukecam';
-    const DB_VERSION = 3;
-    let db;
-    try {
-        db = await openDB(DB_NAME, DB_VERSION);
-    } catch (err) {
-        console.error('[SW] Could not open IndexedDB for photo sync:', err);
-        return;
+    const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const page of pages) {
+        page.postMessage({ type: 'dukecam-process-queue' });
     }
-
-    try {
-        const pending = await getByIndex(db, 'upload_queue', 'status', 'pending');
-        console.log(`[SW] Photo upload sync: ${pending.length} pending`);
-
-        for (const item of pending) {
-            try {
-                const formData = new FormData();
-                const blob = new Blob([item.data], { type: item.type || 'image/jpeg' });
-                formData.append('file', blob, item.filename);
-                if (item.project) formData.append('project', item.project);
-                if (item.worker) formData.append('worker', item.worker);
-                if (item.caption) formData.append('caption', item.caption);
-                if (item.tag) formData.append('tag', item.tag);
-                if (item.buildingId) formData.append('building_id', item.buildingId);
-                if (item.unitId) formData.append('unit_id', item.unitId);
-                if (item.scope) formData.append('scope', item.scope);
-                if (item.lat) formData.append('lat', item.lat);
-                if (item.lng) formData.append('lng', item.lng);
-
-                const resp = await fetch('/api/upload', {
-                    method: 'POST',
-                    body: formData,
-                });
-
-                if (resp.ok) {
-                    item.status = 'uploaded';
-                    item.data = null; // Free memory
-                    await putItem(db, 'upload_queue', item);
-                }
-            } catch (err) {
-                console.error(`[SW] Photo upload failed: ${item.id}`, err);
-                item.retries = (item.retries || 0) + 1;
-                await putItem(db, 'upload_queue', item);
-            }
-        }
-    } finally {
-        db.close();
-    }
+    console.log(`[SW] photo-upload-sync: woke ${pages.length} page(s)`);
 }
 
 /**
