@@ -1,7 +1,7 @@
 import Foundation
 
 /// A building from GET /api/capture/properties (real managed + prospect).
-struct Property: Identifiable, Decodable, Hashable {
+struct Property: Identifiable, Codable, Hashable, Sendable {
     let id: Int
     let name: String
     let city: String
@@ -14,7 +14,7 @@ struct Property: Identifiable, Decodable, Hashable {
 }
 
 /// A suite from GET /api/capture/units/:bid.
-struct Unit: Identifiable, Decodable, Hashable {
+struct Unit: Identifiable, Codable, Hashable, Sendable {
     let unitID: Int
     let suite: String
     let tenant: String
