@@ -336,6 +336,42 @@
 <script>
 (function() {
     const flaggedItems = {{json .FlaggedItems}};
+    const WO_DRAFT_KEY = 'dukecam_wo_draft_{{.Inspection.ID}}';
+
+    function staffLoginUrl() {
+        return '/staff/login?next=' + encodeURIComponent(location.pathname + location.search);
+    }
+
+    function showWoError(message, withSignIn) {
+        const errorEl = document.getElementById('wo-error');
+        errorEl.textContent = message;
+        if (withSignIn) {
+            errorEl.appendChild(document.createTextNode(' '));
+            const a = document.createElement('a');
+            a.href = staffLoginUrl();
+            a.className = 'font-semibold underline';
+            a.textContent = 'Sign in';
+            errorEl.appendChild(a);
+        }
+        errorEl.classList.remove('hidden');
+    }
+
+    function showWoSuccess(data, existing) {
+        document.getElementById('wo-footer').classList.add('hidden');
+        const msg = existing
+            ? (data.message || 'This inspection already has a work order.')
+            : (data.message || 'Work order created!');
+        document.getElementById('wo-success-msg').textContent = msg;
+        const link = document.getElementById('wo-fyxt-link');
+        if (data.fyxt_url) {
+            link.href = data.fyxt_url;
+            link.classList.remove('hidden');
+        } else {
+            link.href = '#';
+            link.classList.add('hidden');
+        }
+        document.getElementById('wo-success').classList.remove('hidden');
+    }
 
     window.openWorkOrderModal = function() {
         const modal = document.getElementById('fyxt-wo-modal');
@@ -365,6 +401,19 @@
         modal.classList.remove('hidden');
         setTimeout(() => descEl.focus(), 100);
     };
+
+    // Back from the staff sign-in: restore what was typed before it.
+    (function restoreWorkOrderDraft() {
+        let saved = null;
+        try { saved = JSON.parse(sessionStorage.getItem(WO_DRAFT_KEY) || 'null'); } catch (e) { saved = null; }
+        if (!saved) return;
+        sessionStorage.removeItem(WO_DRAFT_KEY);
+        window.openWorkOrderModal();
+        if (saved.description) document.getElementById('wo-description').value = saved.description;
+        if (saved.priority) document.getElementById('wo-priority').value = saved.priority;
+        if (saved.targetDate) document.getElementById('wo-target-date').value = saved.targetDate;
+        document.getElementById('wo-desc-hint').classList.add('hidden');
+    })();
 
     window.closeWorkOrderModal = function() {
         document.getElementById('fyxt-wo-modal').classList.add('hidden');
@@ -401,22 +450,29 @@
                 body: JSON.stringify(body),
             });
 
-            const data = await resp.json();
+            const text = await resp.text();
+            let data = {};
+            try { data = text ? JSON.parse(text) : {}; } catch (e) { data = {}; }
 
             if (!resp.ok) {
-                errorEl.textContent = data.error || 'Unknown error creating work order.';
-                errorEl.classList.remove('hidden');
                 submitBtn.disabled = false;
                 submitBtn.textContent = 'Create Work Order in Fyxt';
+                if (resp.status === 403 && data.error === 'staff_login_required') {
+                    // Keep what was typed across the sign-in round trip.
+                    try {
+                        sessionStorage.setItem(WO_DRAFT_KEY, JSON.stringify({
+                            description: description, priority: priority, targetDate: targetDateVal,
+                        }));
+                    } catch (e) { /* storage full / private mode: nothing to restore */ }
+                    showWoError(data.message || 'Creating work orders needs a Thomas Duke staff sign-in.', true);
+                    return;
+                }
+                showWoError(data.error || data.message || (text && text.length < 300 && text.charAt(0) !== '<' ? text : 'Unknown error creating work order (HTTP ' + resp.status + ').'), false);
                 return;
             }
 
-            // Show success
-            document.getElementById('wo-footer').classList.add('hidden');
-            const successEl = document.getElementById('wo-success');
-            document.getElementById('wo-success-msg').textContent = data.message || 'Work order created!';
-            document.getElementById('wo-fyxt-link').href = data.fyxt_url || '#';
-            successEl.classList.remove('hidden');
+            try { sessionStorage.removeItem(WO_DRAFT_KEY); } catch (e) { /* ignore */ }
+            showWoSuccess(data, !!data.existing);
 
         } catch (err) {
             errorEl.textContent = 'Network error: ' + err.message;
