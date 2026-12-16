@@ -1,48 +1,75 @@
 import Foundation
-import UIKit
 
-/// Offline-first inspection store: drafts + their photos are persisted to disk
+enum InspectionError: LocalizedError {
+    case draftGone
+
+    var errorDescription: String? {
+        switch self {
+        case .draftGone: return "That inspection or group no longer exists."
+        }
+    }
+}
+
+/// Offline-first inspection store: drafts and their photos are persisted to disk
 /// immediately, so an inspection created and shot with no signal is durable.
-/// sync() reconciles a draft to the server — create inspection → per-suite
-/// buckets → upload photos — and is safe to re-run (each step is idempotent by
-/// checking the server id it already holds).
+///
+/// `sync` reconciles one draft to the server — create inspection → per-suite
+/// buckets → upload photos — and is safe to re-run: create sends `client_id`
+/// (the draft UUID), quick-bucket is get-or-create by label, and each photo
+/// upload sends `upload_id` (the photo UUID). A per-draft lock stops the launch
+/// sync and a manual Sync from interleaving. After every network step the
+/// current draft is re-read and only the specific field is updated, so photos
+/// or groups added during a sync are kept (and picked up by the same pass).
 @MainActor
 final class InspectionStore: ObservableObject {
     static let shared = InspectionStore()
 
     @Published private(set) var drafts: [InspectionDraft] = []
-    @Published var syncing = false
+    @Published private(set) var syncingIDs: Set<UUID> = []
 
-    private let session: URLSession = {
-        let c = URLSessionConfiguration.default
-        c.waitsForConnectivity = true
-        c.timeoutIntervalForResource = 60 * 60 * 24
-        return URLSession(configuration: c)
-    }()
+    var syncing: Bool { !syncingIDs.isEmpty }
+    func isSyncing(_ id: UUID) -> Bool { syncingIDs.contains(id) }
 
-    init() { drafts = loadManifest() }
+    private var inFlight: Set<UUID> = []
+    /// Drafts whose last failure was permanent; automatic syncs skip them until
+    /// the user taps Sync.
+    private var blocked: Set<UUID> = []
+    private var retryTask: Task<Void, Never>?
+
+    nonisolated static let photoDir = AppDirectories.appSupport("Inspections")
+    private var manifestURL: URL { Self.photoDir.appendingPathComponent("drafts.json") }
+
+    init() {
+        let url = Self.photoDir.appendingPathComponent("drafts.json")
+        if let data = try? Data(contentsOf: url),
+           let rows = try? JSONDecoder().decode([InspectionDraft].self, from: data) {
+            drafts = rows
+        }
+    }
 
     // MARK: Storage
 
-    private var dir: URL {
-        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let d = base.appendingPathComponent("Inspections", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }
-    private var manifestURL: URL { dir.appendingPathComponent("drafts.json") }
-
-    private func loadManifest() -> [InspectionDraft] {
-        guard let data = try? Data(contentsOf: manifestURL),
-              let rows = try? JSONDecoder().decode([InspectionDraft].self, from: data) else { return [] }
-        return rows
-    }
     private func persist() {
         if let data = try? JSONEncoder().encode(drafts) { try? data.write(to: manifestURL, options: .atomic) }
     }
-    private func replace(_ draft: InspectionDraft) {
-        if let i = drafts.firstIndex(where: { $0.id == draft.id }) { drafts[i] = draft } else { drafts.append(draft) }
+
+    private func draft(_ id: UUID) -> InspectionDraft? { drafts.first { $0.id == id } }
+
+    /// Apply a change to the *current* copy of a draft. Returns false if it's gone.
+    @discardableResult
+    private func mutate(_ id: UUID, _ change: (inout InspectionDraft) -> Void) -> Bool {
+        guard let i = drafts.firstIndex(where: { $0.id == id }) else { return false }
+        change(&drafts[i])
         persist()
+        return true
+    }
+
+    private func mutatePhoto(_ draftID: UUID, group: UUID, photo: UUID, _ change: (inout LocalPhoto) -> Void) {
+        mutate(draftID) { d in
+            guard let gi = d.groups.firstIndex(where: { $0.id == group }),
+                  let pi = d.groups[gi].photos.firstIndex(where: { $0.id == photo }) else { return }
+            change(&d.groups[gi].photos[pi])
+        }
     }
 
     // MARK: Draft lifecycle
@@ -55,105 +82,247 @@ final class InspectionStore: ObservableObject {
                                     unitID: unit?.unitID, suite: unit?.suite,
                                     inspectorName: inspector, createdAt: Date(),
                                     serverInspectionID: nil, groups: [group])
-        replace(draft)
+        drafts.append(draft)
+        persist()
         return draft
     }
 
     func addGroup(to draftID: UUID, label: String, unitID: Int?) {
-        guard var draft = drafts.first(where: { $0.id == draftID }) else { return }
-        draft.groups.append(InspectionGroup(id: UUID(), label: label, unitID: unitID, photos: [], serverBucketID: nil))
-        replace(draft)
+        mutate(draftID) {
+            $0.groups.append(InspectionGroup(id: UUID(), label: label, unitID: unitID, photos: [], serverBucketID: nil))
+        }
     }
 
-    func addPhotos(_ images: [UIImage], to draftID: UUID, group groupID: UUID, caption: String) {
-        guard var draft = drafts.first(where: { $0.id == draftID }),
-              let gi = draft.groups.firstIndex(where: { $0.id == groupID }) else { return }
-        for img in images {
-            let photo = LocalPhoto(id: UUID(), caption: caption, createdAt: Date(), uploaded: false)
-            if let jpeg = img.jpegData(compressionQuality: 0.85) {
-                try? jpeg.write(to: dir.appendingPathComponent(photo.filename), options: .atomic)
-                draft.groups[gi].photos.append(photo)
+    /// Only fully synced drafts with no failed photos can be deleted, so a photo
+    /// is never thrown away without the user choosing to.
+    func canDelete(_ draft: InspectionDraft) -> Bool { draft.synced && draft.failedCount == 0 && !isSyncing(draft.id) }
+
+    func deleteDraft(_ id: UUID) {
+        guard let d = draft(id), canDelete(d) else { return }
+        for g in d.groups { for p in g.photos { try? FileManager.default.removeItem(at: Self.photoDir.appendingPathComponent(p.filename)) } }
+        drafts.removeAll { $0.id == id }
+        persist()
+    }
+
+    // MARK: Photos
+
+    /// Persist one photo (original bytes) into a group. The file is written on
+    /// the caller's thread first; if that fails nothing is added and the error
+    /// is thrown. Safe to call from any thread.
+    nonisolated func save(_ photo: PhotoFile, to draftID: UUID, group groupID: UUID) async throws {
+        let local = LocalPhoto(id: UUID(), caption: "", createdAt: Date(), uploaded: false,
+                               fileExtension: photo.format.fileExtension)
+        let url = Self.photoDir.appendingPathComponent(local.filename)
+        do {
+            try photo.data.write(to: url, options: .atomic)
+        } catch {
+            throw PhotoFileError.writeFailed(error.localizedDescription)
+        }
+        guard await attach(local, to: draftID, group: groupID) else {
+            try? FileManager.default.removeItem(at: url)
+            throw InspectionError.draftGone
+        }
+    }
+
+    private func attach(_ photo: LocalPhoto, to draftID: UUID, group groupID: UUID) -> Bool {
+        var attached = false
+        mutate(draftID) { d in
+            guard let gi = d.groups.firstIndex(where: { $0.id == groupID }) else { return }
+            d.groups[gi].photos.append(photo)
+            attached = true
+        }
+        return attached
+    }
+
+    /// Put a draft's permanently failed photos back in line and sync now.
+    func retryFailed(_ draftID: UUID) {
+        mutate(draftID) { d in
+            for gi in d.groups.indices {
+                for pi in d.groups[gi].photos.indices { d.groups[gi].photos[pi].failedMessage = nil }
             }
         }
-        replace(draft)
+        Task { await sync(draftID, manual: true) }
+    }
+
+    /// Delete a draft's permanently failed photos (user-confirmed).
+    func discardFailed(_ draftID: UUID) {
+        mutate(draftID) { d in
+            for gi in d.groups.indices {
+                let failed = d.groups[gi].photos.filter { $0.failedMessage != nil && !$0.uploaded }
+                for p in failed { try? FileManager.default.removeItem(at: Self.photoDir.appendingPathComponent(p.filename)) }
+                d.groups[gi].photos.removeAll { p in failed.contains { $0.id == p.id } }
+            }
+        }
     }
 
     // MARK: Sync
 
-    func syncAll() async { for d in drafts where !d.synced { await sync(d.id) } }
-
-    func sync(_ draftID: UUID) async {
-        guard var draft = drafts.first(where: { $0.id == draftID }) else { return }
-        syncing = true; defer { syncing = false }
-        do {
-            if draft.serverInspectionID == nil {
-                draft.serverInspectionID = try await createServerInspection(draft)
-                replace(draft)
-            }
-            guard let inspID = draft.serverInspectionID else { return }
-
-            for gi in draft.groups.indices {
-                if draft.groups[gi].serverBucketID == nil {
-                    draft.groups[gi].serverBucketID = try await createBucket(inspID, label: draft.groups[gi].label)
-                    replace(draft)
-                }
-                guard let bucket = draft.groups[gi].serverBucketID else { continue }
-                for pi in draft.groups[gi].photos.indices where !draft.groups[gi].photos[pi].uploaded {
-                    let file = dir.appendingPathComponent(draft.groups[gi].photos[pi].filename)
-                    guard let jpeg = try? Data(contentsOf: file) else { continue }
-                    try await uploadInspectionPhoto(inspID, bucket: bucket, jpeg: jpeg,
-                                                    filename: draft.groups[gi].photos[pi].filename)
-                    draft.groups[gi].photos[pi].uploaded = true
-                    try? FileManager.default.removeItem(at: file)
-                    replace(draft)
-                }
-            }
-        } catch {
-            // leave the draft as-is; a later syncAll() resumes from where it stopped.
+    /// Sync every unsynced draft (launch, foreground, network back).
+    func syncAll() async {
+        for id in drafts.filter({ !$0.synced && !blocked.contains($0.id) }).map(\.id) {
+            await sync(id)
         }
     }
 
+    func sync(_ draftID: UUID, manual: Bool = false) async {
+        if manual { blocked.remove(draftID) }
+        guard !blocked.contains(draftID), !inFlight.contains(draftID), let start = draft(draftID) else { return }
+        inFlight.insert(draftID); syncingIDs = inFlight
+        let activity = BackgroundActivity.begin("DukeCam inspection sync")
+        defer {
+            inFlight.remove(draftID); syncingIDs = inFlight
+            activity.end()
+        }
+
+        // 1. The server inspection (client_id makes a repeat return the same one).
+        let inspectionID: Int
+        if let existing = start.serverInspectionID {
+            inspectionID = existing
+        } else {
+            let (outcome, id) = await Self.createServerInspection(start)
+            guard case .success = outcome, let id else { fail(draftID, outcome); return }
+            inspectionID = id
+            guard mutate(draftID, { $0.serverInspectionID = id; $0.syncError = nil }) else { return }
+        }
+
+        // 2. Buckets and photos. Re-read the draft every step.
+        var tried = Set<UUID>()
+        while let current = draft(draftID) {
+            if let g = current.groups.first(where: { $0.serverBucketID == nil }) {
+                let (outcome, bucket) = await Self.createBucket(inspectionID, label: g.label)
+                guard case .success = outcome, let bucket else { fail(draftID, outcome); return }
+                mutate(draftID) { d in
+                    if let gi = d.groups.firstIndex(where: { $0.id == g.id }) { d.groups[gi].serverBucketID = bucket }
+                }
+                continue
+            }
+
+            var next: (group: InspectionGroup, photo: LocalPhoto)?
+            outer: for g in current.groups {
+                for p in g.photos where !p.uploaded && p.failedMessage == nil && !tried.contains(p.id) {
+                    next = (g, p); break outer
+                }
+            }
+            guard let (group, photo) = next, let bucket = group.serverBucketID else { break }
+            tried.insert(photo.id)
+
+            let outcome = await Self.uploadPhoto(inspectionID, bucket: bucket, photo: photo)
+            switch outcome {
+            case .success:
+                mutatePhoto(draftID, group: group.id, photo: photo.id) { $0.uploaded = true }
+                try? FileManager.default.removeItem(at: Self.photoDir.appendingPathComponent(photo.filename))
+            case .permanent(let message):
+                mutatePhoto(draftID, group: group.id, photo: photo.id) { $0.failedMessage = message }
+            case .transient, .offline:
+                fail(draftID, outcome); return
+            }
+        }
+        mutate(draftID) { $0.syncError = nil }
+    }
+
+    /// Record a failed step. Permanent failures wait for a manual Sync; transient
+    /// ones retry shortly (and on foreground / network return).
+    private func fail(_ draftID: UUID, _ outcome: UploadOutcome) {
+        let message: String
+        switch outcome {
+        case .success: return
+        case .permanent(let m): message = m; blocked.insert(draftID)
+        case .transient(let m, _), .offline(let m): message = m; scheduleRetry(outcome)
+        }
+        mutate(draftID) { $0.syncError = message }
+    }
+
+    private func scheduleRetry(_ outcome: UploadOutcome) {
+        guard retryTask == nil else { return }
+        var retryAfter: TimeInterval?
+        if case .transient(_, let ra) = outcome { retryAfter = ra }
+        let delay = UploadHTTP.backoff(attempts: 4, retryAfter: retryAfter)   // ~20-40 s
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self else { return }
+            self.retryTask = nil
+            await self.syncAll()
+        }
+    }
+
+    // MARK: Requests (run off the main actor)
+
     /// POST /api/inspections/create → the server answers with an HX-Redirect
     /// header to /inspection/<id>; we parse the id from it.
-    private func createServerInspection(_ draft: InspectionDraft) async throws -> Int {
-        guard let url = URL(string: Auth.baseURL + "/api/inspections/create") else { throw APIError.badURL }
+    private nonisolated static func createServerInspection(_ draft: InspectionDraft) async -> (UploadOutcome, Int?) {
+        guard let url = URL(string: Auth.baseURL + "/api/inspections/create") else {
+            return (.permanent(message: "The server URL is invalid."), nil)
+        }
         var fields = [
             "template_id": "0",
             "property_id": String(draft.propertyID),
             "property_name": draft.propertyName,
             "building_id": String(draft.propertyID),
             "inspector_name": draft.inspectorName,
+            "client_id": draft.id.uuidString,
         ]
         if let u = draft.unitID { fields["unit_id"] = String(u) }
-        let (_, resp) = try await postForm(url: url, fields: fields)
-        if let loc = resp.value(forHTTPHeaderField: "HX-Redirect") ?? resp.value(forHTTPHeaderField: "Location"),
-           let id = Int(loc.split(separator: "/").last.map(String.init) ?? "") { return id }
-        throw APIError.badStatus(resp.statusCode)
+        do {
+            let (data, resp) = try await postForm(url: url, fields: fields)
+            var id: Int?
+            let outcome = UploadHTTP.outcome(data: data, response: resp) { _, http in
+                let loc = http.value(forHTTPHeaderField: "HX-Redirect") ?? http.value(forHTTPHeaderField: "Location") ?? ""
+                id = Int(loc.split(separator: "/").last.map(String.init) ?? "")
+                return id != nil
+            }
+            return (outcome, id)
+        } catch {
+            return (UploadHTTP.outcome(for: error), nil)
+        }
     }
 
-    private func createBucket(_ inspID: Int, label: String) async throws -> Int {
-        guard let url = URL(string: Auth.baseURL + "/api/inspections/\(inspID)/quick-bucket") else { throw APIError.badURL }
-        let (data, resp) = try await postForm(url: url, fields: ["label": label])
-        guard (200..<300).contains(resp.statusCode) else { throw APIError.badStatus(resp.statusCode) }
+    /// POST /api/inspections/:id/quick-bucket (get-or-create by label).
+    private nonisolated static func createBucket(_ inspectionID: Int, label: String) async -> (UploadOutcome, Int?) {
+        guard let url = URL(string: Auth.baseURL + "/api/inspections/\(inspectionID)/quick-bucket") else {
+            return (.permanent(message: "The server URL is invalid."), nil)
+        }
         struct R: Decodable { let item_id: Int }
-        return try JSONDecoder().decode(R.self, from: data).item_id
+        do {
+            let (data, resp) = try await postForm(url: url, fields: ["label": label])
+            var id: Int?
+            let outcome = UploadHTTP.outcome(data: data, response: resp) { data, _ in
+                id = (try? JSONDecoder().decode(R.self, from: data))?.item_id
+                return id != nil
+            }
+            return (outcome, id)
+        } catch {
+            return (UploadHTTP.outcome(for: error), nil)
+        }
     }
 
-    private func uploadInspectionPhoto(_ inspID: Int, bucket: Int, jpeg: Data, filename: String) async throws {
-        guard let url = URL(string: Auth.baseURL + "/api/inspections/\(inspID)/adhoc/\(bucket)/photo") else { throw APIError.badURL }
+    /// POST /api/inspections/:id/adhoc/:adhocId/photo (multipart "photo",
+    /// `upload_id` = the photo UUID so a retry never stores it twice).
+    private nonisolated static func uploadPhoto(_ inspectionID: Int, bucket: Int, photo: LocalPhoto) async -> UploadOutcome {
+        guard let url = URL(string: Auth.baseURL + "/api/inspections/\(inspectionID)/adhoc/\(bucket)/photo") else {
+            return .permanent(message: "The server URL is invalid.")
+        }
+        guard let bytes = try? Data(contentsOf: photoDir.appendingPathComponent(photo.filename), options: .mappedIfSafe) else {
+            return .permanent(message: "The photo file is missing on this phone.")
+        }
         let boundary = "DukeCam-\(UUID().uuidString)"
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue("true", forHTTPHeaderField: "HX-Request")
         Auth.apply(to: &req)
-        let body = MultipartBody.build(fields: [:], fileField: "photo", filename: filename,
-                                       mime: "image/jpeg", fileData: jpeg, boundary: boundary)
-        let (_, resp) = try await session.upload(for: req, from: body)
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200..<300).contains(code) else { throw APIError.badStatus(code) }
+        var fields: [(String, String)] = [("upload_id", photo.id.uuidString)]
+        if !photo.caption.isEmpty { fields.append(("caption", photo.caption)) }
+        let body = MultipartBody.build(fields: fields, fileField: "photo", filename: photo.filename,
+                                       mime: photo.format.mimeType, fileData: bytes, boundary: boundary)
+        do {
+            let (data, resp) = try await UploadHTTP.session.upload(for: req, from: body)
+            return UploadHTTP.outcome(data: data, response: resp)
+        } catch {
+            return UploadHTTP.outcome(for: error)
+        }
     }
 
-    private func postForm(url: URL, fields: [String: String]) async throws -> (Data, HTTPURLResponse) {
+    private nonisolated static func postForm(url: URL, fields: [String: String]) async throws -> (Data, URLResponse) {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -161,8 +330,7 @@ final class InspectionStore: ObservableObject {
         Auth.apply(to: &req)
         req.httpBody = fields.map { "\($0.key)=\($0.value.addingPercentEncoding(withAllowedCharacters: .urlQueryValueAllowed) ?? $0.value)" }
             .joined(separator: "&").data(using: .utf8)
-        let (data, resp) = try await session.data(for: req)
-        return (data, resp as? HTTPURLResponse ?? HTTPURLResponse())
+        return try await UploadHTTP.session.data(for: req)
     }
 }
 

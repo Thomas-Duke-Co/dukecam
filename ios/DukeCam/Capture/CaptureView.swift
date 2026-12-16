@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Primary field screen: pick a property + suite, then shoot a burst or import a
 /// batch from the roll. Every photo is stamped with building/unit/scope and
-/// dropped into the offline UploadQueue.
+/// written straight into the offline UploadQueue.
 struct CaptureView: View {
     @EnvironmentObject private var appState: AppState
     @StateObject private var store = PropertyStore()
@@ -14,7 +14,6 @@ struct CaptureView: View {
 
     @State private var showCamera = false
     @State private var showRoll = false
-    @State private var justQueued = 0
 
     private var scope: PhotoScope { unit == nil ? .property : .tenant }
 
@@ -24,15 +23,21 @@ struct CaptureView: View {
                 propertySection
                 detailsSection
                 captureSection
-                if justQueued > 0 { queuedBanner }
+                statusSection
             }
             .navigationTitle("Capture")
-            .task { if store.properties.isEmpty { await store.loadProperties() } }
+            .task { await store.loadProperties() }
+            .refreshable { await store.loadProperties() }
             .sheet(isPresented: $showRoll) {
-                PhotoPicker { images in queue(images) }.ignoresSafeArea()
+                PhotoPicker(sink: makeSink()) { _, errors in
+                    if !errors.isEmpty {
+                        appState.report("\(errors.count) photo\(errors.count == 1 ? "" : "s") couldn't be added: \(errors.first ?? "")")
+                    }
+                }
+                .ignoresSafeArea()
             }
             .fullScreenCover(isPresented: $showCamera) {
-                BurstCameraView { image in queue([image]) }
+                BurstCameraView(sink: makeSink())
             }
         }
     }
@@ -41,7 +46,7 @@ struct CaptureView: View {
 
     private var propertySection: some View {
         Section("Property & suite") {
-            if store.loadingProperties {
+            if store.loadingProperties && store.properties.isEmpty {
                 HStack { ProgressView(); Text("Loading properties…").foregroundStyle(.secondary) }
             }
             Picker("Property", selection: $property) {
@@ -60,9 +65,9 @@ struct CaptureView: View {
                     Text("— Whole property —").tag(Unit?.none)
                     ForEach(store.units) { u in Text(u.label).tag(Unit?.some(u)) }
                 }
-                if store.loadingUnits { ProgressView() }
+                if store.loadingUnits && store.units.isEmpty { ProgressView() }
             }
-            if let err = store.error { Text(err).font(.footnote).foregroundStyle(.red) }
+            if let err = store.error { Text(err).font(.footnote).foregroundStyle(store.properties.isEmpty ? .red : .secondary) }
         }
     }
 
@@ -90,40 +95,48 @@ struct CaptureView: View {
             .buttonStyle(.bordered).tint(Theme.teal)
             .disabled(property == nil)
         } footer: {
-            Text(property == nil
-                 ? "Pick a property to start."
-                 : "Tagging to \(property!.name)\(unit.map { " · \($0.suite)" } ?? " · whole property").")
+            if let property {
+                Text("Tagging to \(property.name)\(unit.map { " · \($0.suite)" } ?? " · whole property").")
+            } else {
+                Text("Pick a property to start.")
+            }
         }
     }
 
-    private var queuedBanner: some View {
-        Section {
-            Label("\(justQueued) photo\(justQueued == 1 ? "" : "s") queued for upload",
-                  systemImage: "checkmark.circle.fill")
-                .foregroundStyle(Theme.teal)
+    @ViewBuilder
+    private var statusSection: some View {
+        if appState.pendingUploads > 0 || !appState.failedUploads.isEmpty {
+            Section {
+                if appState.pendingUploads > 0 {
+                    Label("\(appState.pendingUploads) photo\(appState.pendingUploads == 1 ? "" : "s") waiting to upload",
+                          systemImage: "arrow.up.circle")
+                        .foregroundStyle(Theme.teal)
+                }
+                if !appState.failedUploads.isEmpty {
+                    Label("\(appState.failedUploads.count) failed — see Settings to retry or discard",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                }
+            }
         }
     }
 
     // MARK: Actions
 
-    private func queue(_ images: [UIImage]) {
-        guard let property, !images.isEmpty else { return }
-        let worker = appState.workerName
-        for img in images {
-            Task {
-                await appState.uploads.enqueue(
-                    image: img,
-                    projectID: 0,               // building-first: server resolves the project from building_id
-                    workerName: worker,
-                    caption: caption,
-                    tag: tag,
-                    buildingID: property.id,
-                    unitID: unit?.unitID,
-                    scope: scope.rawValue
-                )
-                await appState.refreshPending()
-            }
-        }
-        justQueued += images.count
+    /// A sink that writes one photo into the upload queue with the
+    /// tags selected right now. Errors are thrown back to the camera overlay or
+    /// the picker's summary alert.
+    private func makeSink() -> PhotoSink {
+        let meta = UploadMetadata(
+            projectID: 0,               // building-first: server resolves the project from building_id
+            workerName: appState.workerName,
+            caption: caption,
+            tag: tag,
+            buildingID: property?.id,
+            unitID: unit?.unitID,
+            scope: scope.rawValue
+        )
+        let uploads = appState.uploads
+        return PhotoSink { photo in try await uploads.enqueue(photo, metadata: meta) }
     }
 }

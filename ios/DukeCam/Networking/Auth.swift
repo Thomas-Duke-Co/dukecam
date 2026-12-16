@@ -2,13 +2,12 @@ import Foundation
 
 /// Base URL + optional Cloudflare Access service-token headers.
 ///
-/// dukecam.thomasduke.io is currently a **public CF Access bypass** — no token is
-/// required and none is collected in the UI, so `apply(to:)` is a no-op in normal
-/// operation. This shim is retained so that if the domain is ever re-gated with a
-/// non_identity service-token policy on `/api/*`, a token stored under these keys
-/// (Client ID in UserDefaults, Secret in the Keychain) is attached automatically.
-/// On the LAN, set the base-URL override (Settings → Advanced) to
-/// http://192.168.100.243:4010.
+/// The default server needs no token for the endpoints the app uses, and none is
+/// collected in the UI, so `apply(to:)` is a no-op in normal operation. If the
+/// API is ever gated with a Cloudflare Access service-token policy, a token
+/// stored under these keys (Client ID in UserDefaults, Secret in the Keychain)
+/// is attached automatically. For a self-hosted or LAN server, set the base-URL
+/// override (Settings → Advanced), e.g. http://192.168.1.10:4010.
 enum Auth {
     static let clientIDKey = "cfClientId"
     static let clientSecretKey = "cfClientSecret"

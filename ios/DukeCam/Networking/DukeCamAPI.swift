@@ -14,8 +14,8 @@ enum APIError: Error, LocalizedError {
 }
 
 /// Read-side client for the DukeCam capture endpoints. Photo uploads go through
-/// UploadQueue (background URLSession) rather than here, so they survive app
-/// suspension and offline gaps.
+/// UploadQueue (a disk-backed queue with retry/backoff) rather than here, so a
+/// photo survives offline gaps and app relaunches.
 actor DukeCamAPI {
     static let shared = DukeCamAPI()
 

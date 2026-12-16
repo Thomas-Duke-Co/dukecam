@@ -17,6 +17,10 @@ struct InspectionsView: View {
                 }
                 ForEach(store.drafts) { draft in
                     NavigationLink(value: draft.id) { row(draft) }
+                        .deleteDisabled(!store.canDelete(draft))   // swipe-to-delete synced drafts only
+                }
+                .onDelete { offsets in
+                    for id in offsets.map({ store.drafts[$0].id }) { store.deleteDraft(id) }
                 }
             }
             .navigationTitle("Inspections")
@@ -31,9 +35,12 @@ struct InspectionsView: View {
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     if store.drafts.contains(where: { !$0.synced }) {
-                        Button { Task { await store.syncAll() } } label: {
+                        Button {
+                            Task { for d in store.drafts where !d.synced { await store.sync(d.id, manual: true) } }
+                        } label: {
                             if store.syncing { ProgressView() } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") }
                         }
+                        .disabled(store.syncing)
                     }
                 }
             }
@@ -53,8 +60,12 @@ struct InspectionsView: View {
                 if let s = draft.suite { Label(s, systemImage: "door.left.hand.closed").font(.caption) }
                 Text("\(draft.photoCount) photo\(draft.photoCount == 1 ? "" : "s")").font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                if draft.synced {
+                if draft.failedCount > 0 {
+                    Label("\(draft.failedCount) failed", systemImage: "exclamationmark.triangle.fill").font(.caption2).foregroundStyle(.red)
+                } else if draft.synced {
                     Label("Synced", systemImage: "checkmark.icloud").font(.caption2).foregroundStyle(.green)
+                } else if store.isSyncing(draft.id) {
+                    Label("Syncing", systemImage: "arrow.triangle.2.circlepath").font(.caption2).foregroundStyle(Theme.teal)
                 } else {
                     Label("Offline", systemImage: "icloud.slash").font(.caption2).foregroundStyle(.orange)
                 }
@@ -89,9 +100,12 @@ struct NewInspectionSheet: View {
                         ForEach(propStore.units) { u in Text(u.label).tag(Unit?.some(u)) }
                     }
                 }
+                if let err = propStore.error {
+                    Text(err).font(.footnote).foregroundStyle(propStore.properties.isEmpty ? .red : .secondary)
+                }
             }
             .navigationTitle("New Inspection")
-            .task { if propStore.properties.isEmpty { await propStore.loadProperties() } }
+            .task { await propStore.loadProperties() }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
