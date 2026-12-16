@@ -13,12 +13,12 @@ jobs:
     name: build · vet · test · staticcheck · govulncheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The latest Go release, so govulncheck judges the standard library the
       # build will actually ship with. go.mod's toolchain line pins the minimum.
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
@@ -39,8 +39,9 @@ jobs:
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
-      # Blocking: a public repo should not merge code that calls a known-vulnerable
-      # function. Fix by bumping the dependency (Dependabot opens those PRs).
+      # Blocking: a public repo should not merge code that calls a
+      # known-vulnerable function. Fix by bumping the dependency
+      # (Dependabot opens those PRs).
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
@@ -48,6 +49,6 @@ jobs:
     name: docker build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the production image
         run: docker build -t dukecam:ci .
