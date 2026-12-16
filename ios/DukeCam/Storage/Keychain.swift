@@ -1,8 +1,8 @@
 import Foundation
 import Security
 
-/// Minimal Keychain wrapper for the CF Access session token (populated once the
-/// Access login flow is wired — see AppConfig / the PropertyOS AuthService pattern).
+/// Minimal Keychain wrapper for an optional Cloudflare Access service-token
+/// secret (see Auth). Nothing is stored here by default.
 enum Keychain {
     static let service = "com.thomasduke.dukecam"
 

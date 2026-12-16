@@ -1,6 +1,8 @@
 package main
 
 import (
+	"html"
+	"html/template"
 	"context"
 	"fmt"
 	"log"
@@ -164,9 +166,9 @@ func (a *App) SearchPropertiesHTML(c echo.Context) error {
 			</div>
 		</button>`,
 			b.ID,
-			escapeAttr(b.Name),
+			jsStringAttr(b.Name),
 			b.ID,
-			escapeAttr(addr),
+			jsStringAttr(addr),
 			escapeHTML(b.Name),
 			escapeHTML(addr),
 		))
@@ -368,18 +370,14 @@ func (a *App) FilterInspectionsHTML(c echo.Context) error {
 	return c.HTML(http.StatusOK, sb.String())
 }
 
-// escapeHTML does minimal HTML entity escaping for text content.
-func escapeHTML(s string) string {
-	s = strings.ReplaceAll(s, "&", "&amp;")
-	s = strings.ReplaceAll(s, "<", "&lt;")
-	s = strings.ReplaceAll(s, ">", "&gt;")
-	return s
-}
+// escapeHTML escapes text for HTML content and quoted attribute values.
+func escapeHTML(s string) string { return html.EscapeString(s) }
 
-// escapeAttr escapes a string for use in HTML attribute values (onclick, etc.).
-func escapeAttr(s string) string {
-	s = escapeHTML(s)
-	s = strings.ReplaceAll(s, "'", "&#39;")
-	s = strings.ReplaceAll(s, "\"", "&quot;")
-	return s
-}
+// escapeAttr escapes a plain (non-script) HTML attribute value.
+func escapeAttr(s string) string { return html.EscapeString(s) }
+
+// jsStringAttr escapes s for a single-quoted JavaScript string inside an HTML
+// event-handler attribute (onclick="f('...')"). The browser HTML-decodes the
+// attribute before running the script, so HTML escaping alone (&#39;) would
+// let a quote end the string; JS-escape first, then HTML-escape.
+func jsStringAttr(s string) string { return html.EscapeString(template.JSEscapeString(s)) }

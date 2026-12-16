@@ -28,8 +28,15 @@
     <string>DukeCam uses the camera to document job sites and property inspections.</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>DukeCam lets you import existing photos from your library into a property or inspection.</string>
-    <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>DukeCam can save captured photos back to your library.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>DukeCam adds your location to photos while the camera is open, so the office can see where on the site each photo was taken.</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>DukeCam connects to a DukeCam server on your local network only if you set one under Settings → Advanced.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>ITSAppUsesNonExemptEncryption</key>
     <false/>
     <key>UISupportedInterfaceOrientations</key>

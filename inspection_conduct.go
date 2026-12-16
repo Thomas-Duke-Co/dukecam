@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"context"
 	"fmt"
 	"log"
@@ -417,6 +418,10 @@ type InspectionSubmission struct {
 	Responses     []InspectionItemSubmission `json:"responses"`
 	AdhocItems    []AdhocItemSubmission      `json:"adhoc_items,omitempty"`
 	Complete      bool                       `json:"complete"` // if true, mark completed immediately
+
+	// ClientID, when set, is recorded as the idempotency key in the same
+	// transaction (offline sync). Not read from JSON.
+	ClientID string `json:"-"`
 }
 
 // InspectionItemSubmission is a single checklist item response within a bulk submission.
@@ -457,11 +462,11 @@ func (db *DB) SubmitInspection(ctx context.Context, sub InspectionSubmission) (*
 		                         inspector_id, inspector_name, status, notes,
 		                         completed_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-		        CASE WHEN $8 = 'completed' THEN NOW() ELSE NULL END)
+		        CASE WHEN $10::boolean THEN NOW() ELSE NULL END)
 		RETURNING id, template_id, property_id, property_name, building_id, unit_id,
 		          inspector_id, inspector_name, status, notes, created_at, updated_at, completed_at
 	`, sub.TemplateID, sub.PropertyID, sub.PropertyName, sub.BuildingID, sub.UnitID,
-		sub.InspectorID, sub.InspectorName, status, sub.Notes).Scan(
+		sub.InspectorID, sub.InspectorName, status, sub.Notes, sub.Complete).Scan(
 		&insp.ID, &insp.TemplateID, &insp.PropertyID, &insp.PropertyName,
 		&insp.BuildingID, &insp.UnitID, &insp.InspectorID, &insp.InspectorName,
 		&insp.Status, &insp.Notes, &insp.CreatedAt, &insp.UpdatedAt, &insp.CompletedAt,
@@ -521,12 +526,29 @@ func (db *DB) SubmitInspection(ctx context.Context, sub InspectionSubmission) (*
 		}
 	}
 
+	// Record the offline client's idempotency key in the same transaction, so a
+	// concurrent retry of the same draft can't create a second inspection: the
+	// loser hits the primary key and rolls back.
+	if sub.ClientID != "" {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO inspection_sync_keys (client_id, inspection_id) VALUES ($1, $2)`,
+			sub.ClientID, insp.ID); err != nil {
+			if isUniqueViolation(err) {
+				return nil, errSyncKeyExists
+			}
+			return nil, fmt.Errorf("record sync key: %w", err)
+		}
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit transaction: %w", err)
 	}
 
 	return &insp, nil
 }
+
+// errSyncKeyExists: another request already created the inspection for this client_id.
+var errSyncKeyExists = errors.New("inspection already created for this client_id")
 
 // GetInspectionStats returns completion stats for a given inspection (template items + adhoc items).
 func (db *DB) GetInspectionStats(ctx context.Context, inspectionID int) (InspectionStats, error) {
@@ -596,7 +618,7 @@ func (db *DB) CreateAdhocItemsTables(ctx context.Context) error {
 }
 
 // CreateAdhocItem adds an ad-hoc checklist item to an inspection.
-func (db *DB) CreateAdhocItem(ctx context.Context, inspectionID int, label, categoryName string, description *string) (*InspectionChecklistItem, error) {
+func (db *DB) CreateAdhocItem(ctx context.Context, inspectionID int, label, categoryName string, description, clientID *string) (*InspectionChecklistItem, error) {
 	if categoryName == "" {
 		categoryName = "Ad-hoc Items"
 	}
@@ -610,10 +632,10 @@ func (db *DB) CreateAdhocItem(ctx context.Context, inspectionID int, label, cate
 	var id int
 	var desc *string
 	err := db.pool.QueryRow(ctx, `
-		INSERT INTO inspection_adhoc_items (inspection_id, category_name, label, description, sort_order)
-		VALUES ($1, $2, $3, $4, $5)
+		INSERT INTO inspection_adhoc_items (inspection_id, category_name, label, description, sort_order, client_id)
+		VALUES ($1, $2, $3, $4, $5, $6)
 		RETURNING id, description
-	`, inspectionID, categoryName, label, description, maxSort+1).Scan(&id, &desc)
+	`, inspectionID, categoryName, label, description, maxSort+1, clientID).Scan(&id, &desc)
 	if err != nil {
 		return nil, fmt.Errorf("create adhoc item: %w", err)
 	}
@@ -641,7 +663,7 @@ func (db *DB) GetOrCreateAdhocBucket(ctx context.Context, inspectionID int, labe
 		ORDER BY id LIMIT 1`, inspectionID, label).Scan(&id); err == nil {
 		return id, nil
 	}
-	item, err := db.CreateAdhocItem(ctx, inspectionID, label, "Walk-through", nil)
+	item, err := db.CreateAdhocItem(ctx, inspectionID, label, "Walk-through", nil, nil)
 	if err != nil {
 		return 0, err
 	}

@@ -1,27 +1,36 @@
 /**
- * DukeCam Service Worker v2.0.0
+ * DukeCam Service Worker v2.4.0
  *
  * Full offline PWA support:
  * - Precaches app shell (JS, CSS, icons, key pages)
- * - Runtime caching with network-first for pages, cache-first for media
+ * - Runtime caching with network-first for pages, cache-first for /static and media
  * - Offline fallback page when network unavailable and page not cached
- * - Background Sync API for inspection data + photo uploads
+ * - Background Sync API for inspection data + photo uploads. The upload and
+ *   sync engines live in sync_core.js, shared with the pages, so background
+ *   sync sends the same fields (upload_id, client_photo_id) and follows the
+ *   same retry rules (backoff + jitter, Retry-After, other 4xx permanent).
+ *   Web Locks keep the SW and open tabs from working the same queue at once.
  */
 
-const SW_VERSION = '2.3.0';
+const SW_VERSION = '2.4.0';
 const CACHE_NAME = `dukecam-v${SW_VERSION}`;
 
-// App shell — precached on install. upload.js carries an explicit version
-// query so bumping SW_VERSION forces a fresh fetch (the previous version's
-// cache entry is keyed on the old query string and gets evicted with the
-// old CACHE_NAME on activate).
+// Script URLs carry an explicit version query. The templates use exactly these
+// URLs, so the precached copies are what cache-first serves; bumping SW_VERSION
+// evicts the previous cache on activate.
+const CORE_URL = '/static/js/sync_core.js?v=1';
+
+importScripts(CORE_URL);
+
+// App shell — precached on install. Keep in sync with files that exist in static/.
 const PRECACHE_URLS = [
     '/',
     '/static/js/tailwind.js',
     '/static/js/htmx.min.js',
-    '/static/js/upload.js?v=9',
-    '/static/js/inspection-offline.js',
-    '/static/js/inspection_sync.js',
+    CORE_URL,
+    '/static/js/upload.js?v=10',
+    '/static/js/inspection-offline.js?v=2',
+    '/static/js/inspection_sync.js?v=2',
     '/static/img/tduke-logo.png',
     '/static/img/tduke-favicon.jpg',
     '/static/img/icon-512.png',
@@ -198,257 +207,77 @@ self.addEventListener('sync', (event) => {
 });
 
 /**
- * Photo uploads are done ONLY by the page (upload.js). This handler used to
- * drain the upload_queue itself, but it read an old item schema (item.data,
- * item.filename, item.project, item.worker) while the page stores item.blob,
- * item.fileName, item.projectId... so it posted new Blob([undefined]) - the 9
- * bytes "undefined" - tagged to the picked building, and marked the item
- * 'uploaded' so the page could skip it. Two uploaders on one queue also raced
- * (12 junk "photos", Aug-Oct 2026). Now it only wakes any open DukeCam page,
- * which resumes its own queue; a closed page resumes on next open.
+ * Photo upload queue (upload_queue). If a DukeCam page is open it does the
+ * uploading (it shows progress); wake it and let its Web Lock pick one tab.
+ * With no page open, upload here with the shared engine, under the same lock.
+ * (An older version of this handler read a stale item schema and uploaded
+ * the 9 bytes "undefined"; the shared engine reads the page's own schema.)
  */
 async function doPhotoUploadSync() {
     const pages = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    for (const page of pages) {
-        page.postMessage({ type: 'dukecam-process-queue' });
+    if (pages.length > 0) {
+        for (const page of pages) {
+            page.postMessage({ type: 'dukecam-process-queue' });
+        }
+        console.log(`[SW] photo-upload-sync: woke ${pages.length} page(s)`);
+        return;
     }
-    console.log(`[SW] photo-upload-sync: woke ${pages.length} page(s)`);
+
+    const Core = self.DukeCamSync;
+    let db;
+    try {
+        db = await Core.openExistingDB();
+    } catch (err) {
+        console.error('[SW] Could not open IndexedDB:', err);
+        return;
+    }
+    try {
+        const result = await Core.withLock('dukecam-upload-queue', { ifAvailable: true },
+            () => Core.processUploadQueueInWorker(db));
+        if (result === undefined) {
+            console.log('[SW] photo-upload-sync: a page holds the queue lock');
+            return;
+        }
+        if (result.stopped) {
+            // Network trouble / server busy: reject so the browser retries later.
+            throw new Error('photo uploads incomplete — will retry');
+        }
+        console.log('[SW] photo-upload-sync complete');
+    } finally {
+        db.close();
+    }
 }
 
 /**
- * Perform background sync for inspection data.
+ * Inspection drafts + photos, via the shared engine (same logic as the page):
+ * /sync only for drafts created offline (one per request, photos chunked),
+ * replay against the existing inspection for everything else.
  */
 async function doBackgroundSync() {
-    const DB_NAME = 'dukecam';
-    const DB_VERSION = 3;
-    const DRAFT_STORE = 'inspection_drafts';
-    const PHOTO_STORE = 'inspection_photos';
-
+    const Core = self.DukeCamSync;
     let db;
     try {
-        db = await openDB(DB_NAME, DB_VERSION);
+        db = await Core.openExistingDB();
     } catch (err) {
         console.error('[SW] Could not open IndexedDB:', err);
         return;
     }
 
     try {
-        // Phase 1: Sync pending drafts
-        const pendingDrafts = await getByIndex(db, DRAFT_STORE, 'syncStatus', 'pending');
-        if (pendingDrafts.length > 0) {
-            console.log(`[SW] Syncing ${pendingDrafts.length} pending draft(s)`);
-            await syncDrafts(db, pendingDrafts, DRAFT_STORE, PHOTO_STORE);
+        const result = await Core.withLock('dukecam-inspection-sync', { ifAvailable: true },
+            () => Core.runInspectionSync(db, {}, { force: true }));
+        if (result === undefined) {
+            console.log('[SW] inspection-sync: a page holds the sync lock');
+            return;
         }
-
-        // Phase 2: Sync pending photos (for already-synced inspections)
-        const pendingPhotos = await getByIndex(db, PHOTO_STORE, 'syncStatus', 'pending');
-        const orphanPhotos = pendingPhotos.filter(p => p.inspectionServerId);
-        if (orphanPhotos.length > 0) {
-            console.log(`[SW] Uploading ${orphanPhotos.length} pending photo(s)`);
-            await syncPhotos(db, orphanPhotos, PHOTO_STORE);
+        if (result.stopped) {
+            throw new Error('inspection sync incomplete — will retry'); // browser retries later
         }
-
         console.log('[SW] Background sync complete');
     } catch (err) {
         console.error('[SW] Background sync error:', err);
-        throw err; // Causes the browser to retry later
+        throw err;
     } finally {
         db.close();
     }
-}
-
-// ─── Draft Sync ─────────────────────────────────────────────────
-
-async function syncDrafts(db, drafts, draftStore, photoStore) {
-    const inspections = [];
-
-    for (const draft of drafts) {
-        const syncInsp = {
-            client_id: draft.localId,
-            template_id: draft.templateId || undefined,
-            property_id: draft.propertyId,
-            property_name: draft.propertyName,
-            building_id: draft.buildingId || undefined,
-            unit_id: draft.unitId || undefined,
-            inspector_id: draft.inspectorId || undefined,
-            inspector_name: draft.inspectorName,
-            notes: draft.notes || undefined,
-            complete: draft.status === 'completed',
-            responses: [],
-            adhoc_items: [],
-            photos: [],
-        };
-
-        // Convert responses
-        if (draft.responses) {
-            for (const [key, resp] of Object.entries(draft.responses)) {
-                if (key.startsWith('item_')) {
-                    const itemId = parseInt(key.replace('item_', ''));
-                    if (itemId > 0 && resp.status) {
-                        syncInsp.responses.push({
-                            item_id: itemId,
-                            status: resp.status,
-                            notes: resp.notes || undefined,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Convert adhoc items
-        if (draft.adhocItems) {
-            for (const adhoc of draft.adhocItems) {
-                syncInsp.adhoc_items.push({
-                    label: adhoc.label,
-                    category_name: adhoc.categoryName || 'Ad-hoc Items',
-                    status: adhoc.status || undefined,
-                });
-            }
-        }
-
-        // Include queued photos as base64
-        const draftPhotos = await getByIndex(db, photoStore, 'inspectionLocalId', draft.localId);
-        for (const photo of draftPhotos) {
-            if (photo.syncStatus !== 'synced' && photo.blob) {
-                syncInsp.photos.push({
-                    client_photo_id: photo.id,
-                    filename: photo.fileName,
-                    content_type: photo.mimeType || 'image/jpeg',
-                    data_base64: arrayBufferToBase64(photo.blob),
-                    item_id: photo.itemId || undefined,
-                    adhoc_index: photo.adhocItemId != null ? photo.adhocItemId : undefined,
-                    caption: photo.caption || undefined,
-                    lat: photo.lat || undefined,
-                    lng: photo.lng || undefined,
-                });
-            }
-        }
-
-        inspections.push({ draft, syncInsp, photos: draftPhotos });
-    }
-
-    if (inspections.length === 0) return;
-
-    const resp = await fetch('/api/inspections/sync', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ inspections: inspections.map(i => i.syncInsp) }),
-    });
-
-    if (!resp.ok) {
-        throw new Error(`Batch sync failed: HTTP ${resp.status}`);
-    }
-
-    const result = await resp.json();
-    console.log('[SW] Batch sync result:', result.summary);
-
-    // Update IndexedDB with results
-    for (let i = 0; i < result.results.length; i++) {
-        const r = result.results[i];
-        const inspData = inspections[i];
-
-        if (r.status === 'created' || r.status === 'duplicate') {
-            // Mark draft synced
-            inspData.draft.serverId = r.inspection_id || inspData.draft.serverId;
-            inspData.draft.syncStatus = 'synced';
-            inspData.draft.updatedAt = Date.now();
-            await putItem(db, draftStore, inspData.draft);
-
-            // Mark photos synced
-            for (const photo of inspData.photos) {
-                photo.syncStatus = 'synced';
-                photo.uploadedAt = Date.now();
-                photo.blob = null; // Free memory
-                await putItem(db, photoStore, photo);
-            }
-        } else if (r.status === 'error') {
-            inspData.draft.syncStatus = 'error';
-            await putItem(db, draftStore, inspData.draft);
-        }
-    }
-}
-
-// ─── Photo Sync ─────────────────────────────────────────────────
-
-async function syncPhotos(db, photos, photoStore) {
-    for (const photo of photos) {
-        if (!photo.inspectionServerId || !photo.blob) continue;
-
-        try {
-            const blob = new Blob([photo.blob], { type: photo.mimeType || 'image/jpeg' });
-            const formData = new FormData();
-            formData.append('file', blob, photo.fileName);
-
-            if (photo.itemId) formData.append('item_id', photo.itemId);
-            else if (photo.adhocItemId) formData.append('adhoc_item_id', photo.adhocItemId);
-            if (photo.caption) formData.append('caption', photo.caption);
-
-            const resp = await fetch(`/api/inspections/${photo.inspectionServerId}/photos`, {
-                method: 'POST',
-                body: formData,
-            });
-
-            if (resp.ok || resp.status === 409) {
-                photo.syncStatus = 'synced';
-                photo.uploadedAt = Date.now();
-                photo.blob = null;
-                await putItem(db, photoStore, photo);
-            } else {
-                photo.retries = (photo.retries || 0) + 1;
-                if (photo.retries >= 10) {
-                    photo.syncStatus = 'error';
-                    photo.errorMessage = `HTTP ${resp.status}`;
-                }
-                await putItem(db, photoStore, photo);
-            }
-        } catch (err) {
-            console.error(`[SW] Photo upload failed: ${photo.id}`, err);
-            photo.retries = (photo.retries || 0) + 1;
-            await putItem(db, photoStore, photo);
-        }
-    }
-}
-
-// ─── IndexedDB Helpers (Service Worker context) ─────────────────
-
-function openDB(name, version) {
-    return new Promise((resolve, reject) => {
-        const req = indexedDB.open(name, version);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
-        // Don't handle upgradeneeded — SW should only open existing DB
-        req.onupgradeneeded = (e) => {
-            e.target.transaction.abort();
-            reject(new Error('DB needs upgrade — deferring to main thread'));
-        };
-    });
-}
-
-function getByIndex(db, storeName, indexName, value) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readonly');
-        const req = tx.objectStore(storeName).index(indexName).getAll(value);
-        req.onsuccess = () => resolve(req.result || []);
-        req.onerror = () => reject(req.error);
-    });
-}
-
-function putItem(db, storeName, item) {
-    return new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readwrite');
-        tx.objectStore(storeName).put(item);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-    });
-}
-
-function arrayBufferToBase64(buffer) {
-    let binary = '';
-    const bytes = new Uint8Array(buffer);
-    const chunkSize = 8192;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-        const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-        binary += String.fromCharCode.apply(null, chunk);
-    }
-    return btoa(binary);
 }

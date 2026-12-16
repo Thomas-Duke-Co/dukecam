@@ -3,15 +3,13 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 )
 
@@ -71,12 +69,27 @@ type SyncResponse struct {
 }
 
 // SyncResult is the per-inspection result within a batch sync response.
+//
+// Re-sending the same client_id is always safe: the inspection is created once,
+// and each photo is stored once per client_photo_id. PhotosAcked lists photos
+// that are now safely on the server (stored by this request or an earlier one);
+// only those may be cleared on the device. PhotoErrors lists the rest, with
+// Permanent set when retrying can't help (not an image, too large).
 type SyncResult struct {
-	ClientID     string `json:"client_id"`
-	Status       string `json:"status"` // "created", "duplicate", "error"
-	InspectionID *int   `json:"inspection_id,omitempty"`
-	PhotoCount   int    `json:"photo_count"`
-	Error        string `json:"error,omitempty"`
+	ClientID     string           `json:"client_id"`
+	Status       string           `json:"status"` // "created", "duplicate", "partial", "error"
+	InspectionID *int             `json:"inspection_id,omitempty"`
+	PhotoCount   int              `json:"photo_count"` // photos stored by this request
+	PhotosAcked  []string         `json:"photos_acked"`
+	PhotoErrors  []SyncPhotoError `json:"photo_errors"`
+	Error        string           `json:"error,omitempty"`
+}
+
+// SyncPhotoError explains why one photo in a sync payload wasn't stored.
+type SyncPhotoError struct {
+	ClientPhotoID string `json:"client_photo_id"`
+	Error         string `json:"error"`
+	Permanent     bool   `json:"permanent"`
 }
 
 // SyncSummary provides aggregate counts for the batch.
@@ -134,7 +147,7 @@ func (a *App) BatchSyncHandler(c echo.Context) error {
 	if err := c.Bind(&req); err != nil {
 		log.Printf("batch sync bind error: %v", err)
 		return c.JSON(http.StatusBadRequest, map[string]string{
-			"error": "Invalid request body: " + err.Error(),
+			"error": "invalid request body",
 		})
 	}
 
@@ -146,7 +159,7 @@ func (a *App) BatchSyncHandler(c echo.Context) error {
 	}
 
 	// Cap batch size to prevent abuse
-	const maxBatchSize = 50
+	const maxBatchSize = 20
 	if len(req.Inspections) > maxBatchSize {
 		return c.JSON(http.StatusBadRequest, map[string]string{
 			"error": fmt.Sprintf("batch size %d exceeds maximum of %d", len(req.Inspections), maxBatchSize),
@@ -161,7 +174,7 @@ func (a *App) BatchSyncHandler(c echo.Context) error {
 		results = append(results, result)
 
 		switch result.Status {
-		case "created":
+		case "created", "partial":
 			created++
 		case "duplicate":
 			duplicates++
@@ -233,63 +246,72 @@ func (a *App) processSyncInspection(ctx context.Context, syncInsp SyncInspection
 		}
 	}
 
-	// ── Idempotency check ──
-	existingID, err := a.db.LookupSyncKey(ctx, syncInsp.ClientID)
-	if err == nil && existingID != nil {
-		// Already synced — return duplicate with the existing inspection ID
+	// ── Idempotency: an inspection already created for this client_id gets
+	// only its not-yet-stored photos processed (repeats are how a client sends
+	// photos that didn't fit in the first request).
+	if existingID, err := a.db.LookupSyncKey(ctx, syncInsp.ClientID); err == nil && existingID != nil {
 		result.Status = "duplicate"
 		result.InspectionID = existingID
-		log.Printf("sync duplicate: client_id=%s → inspection_id=%d", syncInsp.ClientID, *existingID)
+		a.syncPhotos(ctx, *existingID, syncInsp, &result, true)
+		log.Printf("sync duplicate: client_id=%s → inspection_id=%d (+%d photos)", syncInsp.ClientID, *existingID, result.PhotoCount)
 		return result
 	}
 
-	// ── Create the inspection via existing SubmitInspection ──
+	// ── Create the inspection; the sync key is recorded in the same transaction ──
 	sub := InspectionSubmission{
 		TemplateID:    syncInsp.TemplateID,
 		PropertyID:    syncInsp.PropertyID,
-		PropertyName:  syncInsp.PropertyName,
+		PropertyName:  truncate(syncInsp.PropertyName, 300),
 		BuildingID:    syncInsp.BuildingID,
 		UnitID:        syncInsp.UnitID,
 		InspectorID:   syncInsp.InspectorID,
-		InspectorName: syncInsp.InspectorName,
+		InspectorName: truncate(syncInsp.InspectorName, 200),
 		Notes:         syncInsp.Notes,
 		AdhocItems:    syncInsp.AdhocItems,
 		Complete:      syncInsp.Complete,
+		ClientID:      syncInsp.ClientID,
 	}
-
-	// Convert SyncItemResponse to InspectionItemSubmission (strip inline photos)
 	sub.Responses = make([]InspectionItemSubmission, len(syncInsp.Responses))
 	for i, r := range syncInsp.Responses {
-		sub.Responses[i] = InspectionItemSubmission{
-			ItemID: r.ItemID,
-			Status: r.Status,
-			Notes:  r.Notes,
-		}
+		sub.Responses[i] = InspectionItemSubmission{ItemID: r.ItemID, Status: r.Status, Notes: r.Notes}
 	}
 
 	insp, err := a.db.SubmitInspection(ctx, sub)
+	if errors.Is(err, errSyncKeyExists) {
+		// A concurrent request for the same draft won the race: treat as a repeat.
+		if existingID, lerr := a.db.LookupSyncKey(ctx, syncInsp.ClientID); lerr == nil && existingID != nil {
+			result.Status = "duplicate"
+			result.InspectionID = existingID
+			a.syncPhotos(ctx, *existingID, syncInsp, &result, true)
+			return result
+		}
+	}
 	if err != nil {
 		result.Status = "error"
-		result.Error = "Failed to save inspection: " + err.Error()
+		result.Error = "failed to save inspection"
 		log.Printf("sync submit error for client_id=%s: %v", syncInsp.ClientID, err)
 		return result
 	}
 
-	// Record the idempotency key
-	if err := a.db.InsertSyncKey(ctx, syncInsp.ClientID, insp.ID); err != nil {
-		log.Printf("sync key insert warning for client_id=%s: %v", syncInsp.ClientID, err)
-		// Non-fatal — the inspection was created, just the key wasn't recorded
-	}
+	result.Status = "created"
+	result.InspectionID = &insp.ID
+	a.syncPhotos(ctx, insp.ID, syncInsp, &result, false)
+	log.Printf("sync created: client_id=%s → inspection_id=%d (%d photos, %d failed)",
+		syncInsp.ClientID, insp.ID, result.PhotoCount, len(result.PhotoErrors))
+	return result
+}
 
-	// ── Process inline photos ──
-	photoCount := 0
+// syncPhotos stores a sync payload's photos (top-level and per-response) on an
+// inspection, filling the result's acks and errors. On a repeat (onlyKeyed),
+// photos without a client_photo_id are skipped: they can't be deduplicated,
+// and older clients resend everything.
+func (a *App) syncPhotos(ctx context.Context, inspectionID int, syncInsp SyncInspection, result *SyncResult, onlyKeyed bool) {
+	result.PhotosAcked = []string{}
+	result.PhotoErrors = []SyncPhotoError{}
 
-	// Collect all photos: top-level + per-response inline
-	allPhotos := make([]SyncPhoto, 0, len(syncInsp.Photos))
-	allPhotos = append(allPhotos, syncInsp.Photos...)
+	allPhotos := append([]SyncPhoto{}, syncInsp.Photos...)
 	for _, resp := range syncInsp.Responses {
 		for _, p := range resp.Photos {
-			// Ensure item_id is set from the response
 			if p.ItemID == nil {
 				itemID := resp.ItemID
 				p.ItemID = &itemID
@@ -297,96 +319,58 @@ func (a *App) processSyncInspection(ctx context.Context, syncInsp SyncInspection
 			allPhotos = append(allPhotos, p)
 		}
 	}
+	if len(allPhotos) == 0 {
+		return
+	}
 
-	// Get adhoc item IDs for linking (they were just created in order)
-	var adhocIDs []int
-	if len(syncInsp.AdhocItems) > 0 {
-		adhocIDs, err = a.db.GetAdhocItemIDs(ctx, insp.ID)
-		if err != nil {
-			log.Printf("sync: failed to get adhoc item IDs for inspection %d: %v", insp.ID, err)
-		}
+	adhocIDs, err := a.db.GetAdhocItemIDs(ctx, inspectionID)
+	if err != nil {
+		log.Printf("sync: adhoc item IDs for inspection %d: %v", inspectionID, err)
 	}
 
 	for _, photo := range allPhotos {
-		err := a.processSyncPhoto(ctx, insp.ID, photo, adhocIDs)
-		if err != nil {
-			log.Printf("sync photo error for inspection %d: %v", insp.ID, err)
-			continue // non-fatal: skip failed photos
+		key := cleanUploadID(photo.ClientPhotoID)
+		if key == nil && onlyKeyed {
+			continue
 		}
-		photoCount++
+		dup, uerr := a.processSyncPhoto(ctx, inspectionID, photo, key, adhocIDs)
+		if uerr != nil {
+			permanent := uerr.Status < 500 && uerr.Status != http.StatusTooManyRequests
+			log.Printf("sync photo error for inspection %d (photo %q): %s", inspectionID, photo.ClientPhotoID, uerr.Msg)
+			result.PhotoErrors = append(result.PhotoErrors, SyncPhotoError{
+				ClientPhotoID: photo.ClientPhotoID, Error: uerr.Msg, Permanent: permanent,
+			})
+			continue
+		}
+		if !dup {
+			result.PhotoCount++
+		}
+		if key != nil {
+			result.PhotosAcked = append(result.PhotosAcked, *key)
+		}
 	}
-
-	result.Status = "created"
-	result.InspectionID = &insp.ID
-	result.PhotoCount = photoCount
-
-	log.Printf("sync created: client_id=%s → inspection_id=%d (%d photos)",
-		syncInsp.ClientID, insp.ID, photoCount)
-	return result
+	if len(result.PhotoErrors) > 0 {
+		result.Status = "partial"
+	}
 }
 
-// processSyncPhoto decodes and saves a single base64-encoded photo from the sync payload.
-func (a *App) processSyncPhoto(ctx context.Context, inspectionID int, photo SyncPhoto, adhocIDs []int) error {
+// processSyncPhoto decodes one base64 photo from a sync payload and stores it
+// through the shared pipeline. Returns whether it was already stored.
+func (a *App) processSyncPhoto(ctx context.Context, inspectionID int, photo SyncPhoto, key *string, adhocIDs []int) (bool, *uploadError) {
 	if photo.DataBase64 == "" {
-		return fmt.Errorf("empty photo data")
+		return false, badUpload(http.StatusBadRequest, "empty photo data")
 	}
-
-	// Decode base64 data
+	if key != nil {
+		if _, err := a.db.GetInspectionPhotoIDByUploadID(ctx, *key); err == nil {
+			return true, nil // already stored by an earlier request
+		}
+	}
 	data, err := base64.StdEncoding.DecodeString(photo.DataBase64)
 	if err != nil {
-		return fmt.Errorf("decode base64: %w", err)
+		return false, badUpload(http.StatusBadRequest, "photo data is not valid base64")
 	}
 
-	if len(data) == 0 {
-		return fmt.Errorf("decoded photo data is empty")
-	}
-
-	// Determine file extension from content type or filename
-	ext := filepath.Ext(photo.Filename)
-	if ext == "" {
-		switch photo.ContentType {
-		case "image/jpeg", "image/jpg":
-			ext = ".jpg"
-		case "image/png":
-			ext = ".png"
-		case "image/webp":
-			ext = ".webp"
-		case "image/heic":
-			ext = ".heic"
-		default:
-			ext = ".jpg"
-		}
-	}
-
-	// Generate unique filename and storage path
-	dateDir := time.Now().Format("2006-01-02")
-	fileUUID := uuid.New().String()
-	filename := fileUUID + ext
-	storagePath := filepath.Join(a.config.StoragePath, "inspections", dateDir, filename)
-	thumbPath := filepath.Join(a.config.ThumbPath, "inspections", dateDir, filename)
-
-	// Ensure directories exist
-	os.MkdirAll(filepath.Dir(storagePath), 0755)
-	os.MkdirAll(filepath.Dir(thumbPath), 0755)
-
-	// Write the raw file
-	if err := os.WriteFile(storagePath, data, 0644); err != nil {
-		return fmt.Errorf("write photo file: %w", err)
-	}
-
-	// Try to generate thumbnail (best-effort — don't fail the sync if thumbnail fails)
-	var thumbPathPtr *string
-	thumb, err := generateThumbnailFromBytes(data, ext)
-	if err == nil && thumb != nil {
-		if writeErr := os.WriteFile(thumbPath, thumb, 0644); writeErr == nil {
-			thumbPathPtr = &thumbPath
-		}
-	}
-
-	// Determine item linkage
-	var itemID *int
-	var adhocItemID *int
-
+	var itemID, adhocItemID *int
 	if photo.ItemID != nil && *photo.ItemID > 0 {
 		itemID = photo.ItemID
 	} else if photo.AdhocIndex != nil && *photo.AdhocIndex >= 0 && *photo.AdhocIndex < len(adhocIDs) {
@@ -394,21 +378,16 @@ func (a *App) processSyncPhoto(ctx context.Context, inspectionID int, photo Sync
 		adhocItemID = &aid
 	}
 
-	// Insert photo record
-	p := InspectionPhoto{
-		InspectionID: inspectionID,
-		ItemID:       itemID,
-		AdhocItemID:  adhocItemID,
-		Filename:     filename,
-		StoragePath:  storagePath,
-		ThumbPath:    thumbPathPtr,
-		Caption:      photo.Caption,
-		Lat:          photo.Lat,
-		Lng:          photo.Lng,
-		FileSize:     intPtr(len(data)),
-	}
-
-	return a.db.InsertInspectionPhoto(ctx, &p)
+	_, dup, uerr := a.storeInspectionPhoto(ctx, data, InspectionPhoto{
+		InspectionID:   inspectionID,
+		ItemID:         itemID,
+		AdhocItemID:    adhocItemID,
+		Caption:        photo.Caption,
+		Lat:            photo.Lat,
+		Lng:            photo.Lng,
+		ClientUploadID: key,
+	})
+	return dup, uerr
 }
 
 // GetAdhocItemIDs returns the IDs of all adhoc items for an inspection, in sort_order.
@@ -431,18 +410,4 @@ func (db *DB) GetAdhocItemIDs(ctx context.Context, inspectionID int) ([]int, err
 		ids = append(ids, id)
 	}
 	return ids, nil
-}
-
-// generateThumbnailFromBytes is a simple wrapper that decodes image bytes and creates a thumbnail.
-// Returns nil if image processing fails (non-fatal for sync).
-func generateThumbnailFromBytes(data []byte, ext string) ([]byte, error) {
-	// For sync photos, we skip thumbnail generation here — the full image pipeline
-	// can process thumbnails asynchronously or on first access. This keeps sync fast.
-	// TODO: integrate with existing imaging.go ProcessUpload for full EXIF/orient/thumb pipeline
-	return nil, nil
-}
-
-// intPtr returns a pointer to an int value.
-func intPtr(v int) *int {
-	return &v
 }

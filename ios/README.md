@@ -1,25 +1,20 @@
 # DukeCam — native iOS app
 
-Native SwiftUI field-capture app for Thomas Duke Company. Bead: **claudecode-hrjgg**.
-Backend is the Go/Echo DukeCam server (`rackyboi-remote:/opt/apps/dukecam`,
-`192.168.100.243:4010`), public at `dukecam.thomasduke.io`.
+Native SwiftUI field-capture app for Thomas Duke Company. The backend is the
+Go/Echo DukeCam server in this repository; the default server is
+`https://dukecam.thomasduke.io`.
 
-## Onboarding (zero-setup)
+Field crews use it to shoot bursts of construction and property photos on job
+sites with poor signal, so the app is built around durable offline capture: every
+photo is written to disk the moment it's taken and uploaded when the network allows.
 
-The CF Access app on `dukecam.thomasduke.io` is a **"Public bypass"** policy today —
-the domain and its `/api/*` are reachable with **no token**. So a fresh TestFlight
-install captures immediately: open → pick a property → shoot → uploads drain. No
-login, no token, not even a required name (the name field is optional, for photo
-attribution). Settings → **Advanced** hides a base-URL override for on-LAN dev only.
+## Onboarding (zero setup)
 
-Trade-off: "public" means the whole internet can reach the API, not just testers
-(bead `claudecode-bbipd`). To lock it back down without adding tester friction,
-re-gate `/api/*` with a CF Access **service token** and bake it into the binary as a
-default (`Auth` already attaches a token if one is present under its keys); the
-"correct" long-term answer is the per-user Access login stubbed below.
-
-This is the native counterpart to the DukeCam PWA — same backend, better camera +
-truly reliable offline capture (iOS PWAs have flaky background sync).
+The endpoints the app uses (capture lists, uploads, inspections) are public, so a
+fresh install captures immediately: open → pick a property → shoot → uploads drain.
+There's no login or token; the name field is optional and only attributes photos.
+Settings → **Advanced** has a base-URL override for a self-hosted or LAN server
+(e.g. `http://192.168.1.10:4010`).
 
 ## Build
 
@@ -27,40 +22,73 @@ truly reliable offline capture (iOS PWAs have flaky background sync).
 brew install xcodegen        # if needed
 cd ios                       # from the repo root
 xcodegen generate            # produces DukeCam.xcodeproj (git-ignored)
-open DukeCam.xcodeproj        # set DEVELOPMENT_TEAM, then run on device/sim
+open DukeCam.xcodeproj       # run on a device or simulator
 ```
+
+`project.yml` sets `DEVELOPMENT_TEAM` to the Thomas Duke team and the bundle id
+`com.thomasduke.dukecam`. Simulator builds need no signing
+(`CODE_SIGNING_ALLOWED=NO`). **Forking:** change `DEVELOPMENT_TEAM` and
+`bundleIdPrefix` / `PRODUCT_BUNDLE_IDENTIFIER` in `project.yml` to your own team and
+bundle id, and `AppConfig.baseURL` to your server, then regenerate.
+
+The build number is `CURRENT_PROJECT_VERSION` in `project.yml`; see `RELEASE.md`.
 
 ## Architecture
 
 | Area | Files | Notes |
 |------|-------|-------|
-| App shell | `App/` | `DukeCamApp`, `RootView` (Capture / Inspections / Settings tabs), `AppState`, `AppConfig` |
-| Networking | `Networking/` | `DukeCamAPI` actor + `Models` (`Property`, `Unit`) → `GET /api/capture/properties`, `/api/capture/units/:bid` |
-| Capture | `Capture/` | `CaptureView` (property→suite picker, Take Photos, Add from Roll), `PhotoPicker` (PHPicker multi-select), `CameraPicker`, `PropertyStore` |
-| Upload | `Upload/` | `UploadQueue` actor — disk-backed, connectivity-aware; JPEG + manifest persisted on capture, drained via `waitsForConnectivity`, resumed on launch |
-| Inspections | `Inspections/` | placeholder for the offline-first inspection flow (see below) |
-| Storage | `Storage/` | `Keychain` (CF Access token, once auth is wired) |
+| App shell | `App/` | `DukeCamApp`, `RootView` (Capture / Inspections / Settings tabs, failed-upload list), `AppState` (drain triggers, badge), `AppConfig` |
+| Networking | `Networking/` | `DukeCamAPI` actor + `Models` (`Property`, `Unit`) → `GET /api/capture/properties`, `/api/capture/units/:bid`; `UploadHTTP` (retry classification, backoff, multipart) |
+| Capture | `Capture/` | `CaptureView`, `BurstCameraView` + `CameraController` (AVFoundation on its own queue, one delegate per shot), `LocationProvider` (GPS into EXIF), `PhotoPicker` (PHPicker, original files), `PropertyStore` (cached property/suite lists) |
+| Upload | `Upload/` | `UploadQueue` actor: disk-backed queue of original photo bytes + JSON manifest |
+| Inspections | `Inspections/` | `InspectionStore` + views: offline-first inspections with per-suite photo groups |
+| Shared | `Shared/` | Image format detection and ImageIO thumbnails, background-task and network monitors, theme |
+| Storage | `Storage/` | `Keychain` (optional Cloudflare Access service-token secret; unused by default) |
 
-## Feature parity with the web app (target)
+### Photos
 
-- [x] Property → Unit picker (sourced from the same `/api/capture/*` endpoints — DB-direct
-      because PropertyOS `/api/buildings/:id` 401s for the service token; see `claudecode-df5l3`)
+Photos are stored and uploaded as the exact bytes the camera or photo library
+produced (usually HEIC; the server converts it), so EXIF capture time and GPS reach
+the server. The camera merges the current location into the photo's metadata when
+location access is allowed; without it, photos are still captured and uploaded. The
+filename extension and MIME type always match the bytes.
+
+### Upload queue
+
+- Each photo is written to Application Support before a manifest row is added; a
+  failed write adds nothing and the user sees the error.
+- Drains run on enqueue, on app foreground, when the network returns, and on a timer
+  for the next retry. A drain loops until nothing is eligible, so photos added
+  mid-drain go out in the same run. Each drain runs inside a UIKit background task so
+  it can finish if the phone locks.
+- Network errors, 408, 429 and 5xx retry with exponential backoff plus jitter,
+  honouring `Retry-After`, capped at about 5 minutes. Other 4xx responses are
+  permanent: the photo moves to Settings → Failed uploads with the server's message,
+  where it can be retried or discarded. Photos are never dropped silently.
+- Every upload sends `upload_id` (the queue row's UUID), so a retry after a lost
+  response never stores a duplicate.
+- Uploads use a foreground `URLSession` (60 s per request, 5 min per resource). If iOS
+  suspends the app mid-upload, the request fails and is retried on the next drain.
+
+## Feature status
+
+- [x] Property → suite picker (`/api/capture/*`), cached for offline cold launches
 - [x] Photo tagging: `building_id` / `unit_id` / `scope` on every upload
-- [x] **Burst camera** ("Take Photos"): AVFoundation live camera stays open between
-      shots, count + thumbnail strip, each frame streamed to the queue (`BurstCameraView`)
-- [x] "Add from Roll" (PHPicker multi-select) — queues offline
-- [x] Offline-durable upload queue (photo persisted to disk the instant it's taken)
+- [x] **Burst camera** ("Take Photos"): live camera stays open between shots; every
+      tap is captured and persisted, with a count and a strip of small thumbnails
+- [x] "Add from Roll" (PHPicker multi-select), original files with EXIF
+- [x] Offline-durable upload queue with retry/backoff and a failed list
 - [x] **Offline-first inspections + per-suite groups** (`InspectionStore`): create a
-      draft with no signal → shoot per-suite groups → `sync()` creates the server
-      inspection (parses the `HX-Redirect` id) → per-suite `quick-bucket` → uploads each
-      photo to `/adhoc/:id/photo`. Idempotent + resumes on launch.
-- [ ] CF Access login flow (mirror PropertyOS `AuthService` — ASWebAuthenticationSession)
-- [ ] Background URLSession so uploads drain after app termination (queue is already
-      disk-backed, so this is a session/delegate swap)
-- [ ] App icon + unlisted-distribution / TestFlight (mirror PropertyOS model)
+      draft with no signal → shoot per-suite groups → sync creates the server
+      inspection (`client_id` = draft UUID, id parsed from `HX-Redirect`) → per-suite
+      `quick-bucket` → uploads each photo to `/adhoc/:id/photo` with `upload_id`.
+      Idempotent, locked per draft, resumes on launch / foreground / network return.
+- [x] App icon, privacy manifest, TestFlight pipeline (`RELEASE.md`)
+- [ ] Background `URLSession` so uploads continue after the app is suspended or
+      terminated (the queue is already disk-backed)
+- [ ] Per-user sign-in for staff-only actions (not needed for capture)
 
 ## Backend note
 
-The building-first capture flow uploads with `project_id=0` + a `building_id`; the server
-should get-or-create the building's DukeCam project when `project_id` is absent. Small
-`UploadPhoto` tweak tracked alongside this bead.
+The building-first capture flow uploads with `project_id=0` and a `building_id`; the
+server get-or-creates the building's DukeCam project.

@@ -19,6 +19,47 @@ const PHOTO_QUEUE_STORE = 'inspection_photos';
 let inspectionDB = null;
 let inspectionDBReady = false;
 
+// 'uploading' rows are only reset when they made no progress for this long
+// (another tab or the service worker may be mid-upload).
+const INSPECTION_STALE_UPLOADING_MS = 3 * 60 * 1000;
+const CLIENT_PHOTO_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** RFC 4122 v4 UUID (client_photo_id / upload_id). */
+function inspectionUuid() {
+    if (self.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+/**
+ * Every queued photo needs a stable client_photo_id, persisted with it —
+ * including photos queued by older code. Assign one on read if missing.
+ */
+async function withClientPhotoIds(photos) {
+    const list = Array.isArray(photos) ? photos : (photos ? [photos] : []);
+    for (const photo of list) {
+        if (photo && !CLIENT_PHOTO_ID_RE.test(photo.clientPhotoId || '')) {
+            photo.clientPhotoId = inspectionUuid();
+            try {
+                await idbUpdateRecord(PHOTO_QUEUE_STORE, photo.id, (rec) => {
+                    if (CLIENT_PHOTO_ID_RE.test(rec.clientPhotoId || '')) {
+                        photo.clientPhotoId = rec.clientPhotoId; // someone beat us to it
+                        return false;
+                    }
+                    rec.clientPhotoId = photo.clientPhotoId;
+                });
+            } catch (err) {
+                console.warn('[Inspection] Could not persist client_photo_id:', err);
+            }
+        }
+    }
+    return photos;
+}
+
 // ─── IndexedDB Setup ─────────────────────────────────────────────
 
 /**
@@ -89,6 +130,32 @@ function idbPut(storeName, item) {
             const store = tx.objectStore(storeName);
             const req = store.put(item);
             tx.oncomplete = () => resolve(req.result);
+            tx.onerror = (e) => reject(e.target.error);
+        } catch (err) {
+            reject(err);
+        }
+    });
+}
+
+/**
+ * Atomic read-modify-write. mutator(record) may return false to skip the write.
+ * Resolves to the record (or null if it doesn't exist).
+ */
+function idbUpdateRecord(storeName, key, mutator) {
+    if (!inspectionDBReady) return Promise.reject(new Error('DB not ready'));
+    return new Promise((resolve, reject) => {
+        let result = null;
+        try {
+            const tx = inspectionDB.transaction(storeName, 'readwrite');
+            const store = tx.objectStore(storeName);
+            const req = store.get(key);
+            req.onsuccess = () => {
+                const rec = req.result;
+                if (!rec) return;
+                result = rec;
+                if (mutator(rec) !== false) store.put(rec);
+            };
+            tx.oncomplete = () => resolve(result);
             tx.onerror = (e) => reject(e.target.error);
         } catch (err) {
             reject(err);
@@ -223,6 +290,10 @@ async function createInspectionDraft(params) {
         inspectorName: params.inspectorName || '',
         status: 'in_progress', // draft, in_progress, completed
         syncStatus: 'synced',  // synced, pending, error
+        // Drafts of inspections that already exist on the server replay their
+        // edits against that inspection; only drafts created offline go
+        // through /api/inspections/sync (until their first full sync).
+        initialSyncDone: !!params.serverId,
         notes: null,
         // Checklist responses keyed by item identifier
         // Format: { "item_<id>": { status: "pass"|"fail"|"needs_attention"|null, notes: "" },
@@ -264,18 +335,21 @@ async function getInspectionDraftByServerId(serverId) {
  * @returns {Promise<Object>} Updated draft
  */
 async function updateDraftResponse(localId, itemKey, response) {
-    const draft = await getInspectionDraft(localId);
+    // Atomic: the sync engine may be writing this draft at the same moment.
+    const draft = await idbUpdateRecord(DRAFT_STORE, localId, (rec) => {
+        rec.responses = rec.responses || {};
+        rec.responses[itemKey] = {
+            ...rec.responses[itemKey],
+            ...response,
+            updatedAt: Date.now(),
+        };
+        rec.updatedAt = Date.now();
+        rec.nextAttemptAt = 0;
+        // A failed draft stays failed (the user sees it and decides); new edits
+        // are kept and go out with the next Retry.
+        if (rec.syncStatus !== 'error') rec.syncStatus = 'pending';
+    });
     if (!draft) throw new Error(`Draft not found: ${localId}`);
-
-    draft.responses[itemKey] = {
-        ...draft.responses[itemKey],
-        ...response,
-        updatedAt: Date.now(),
-    };
-    draft.updatedAt = Date.now();
-    draft.syncStatus = 'pending';
-
-    await idbPut(DRAFT_STORE, draft);
     return draft;
 }
 
@@ -301,12 +375,16 @@ async function addDraftAdhocItem(localId, item) {
         createdAt: Date.now(),
     };
 
-    draft.adhocItems.push(adhocItem);
-    draft.responses[adhocId] = { status: null, notes: item.notes || '' };
-    draft.updatedAt = Date.now();
-    draft.syncStatus = 'pending';
-
-    await idbPut(DRAFT_STORE, draft);
+    const saved = await idbUpdateRecord(DRAFT_STORE, localId, (rec) => {
+        rec.adhocItems = rec.adhocItems || [];
+        rec.responses = rec.responses || {};
+        rec.adhocItems.push(adhocItem);
+        rec.responses[adhocId] = { status: null, notes: item.notes || '' };
+        rec.updatedAt = Date.now();
+        rec.nextAttemptAt = 0;
+        if (rec.syncStatus !== 'error') rec.syncStatus = 'pending';
+    });
+    if (saved) Object.assign(draft, saved);
     console.log(`[Inspection] Adhoc item added to ${localId}: ${adhocId}`);
     return draft;
 }
@@ -329,18 +407,23 @@ async function updateInspectionDraft(localId, updates) {
 }
 
 /**
- * Mark a draft as synced with the server.
+ * Mark a draft as synced with the server. Sets serverId only if the draft has
+ * none yet — it never replaces an existing serverId with a different one
+ * (doing so used to point later edits at a junk inspection).
  */
 async function markDraftSynced(localId, serverId) {
-    const draft = await getInspectionDraft(localId);
-    if (!draft) return;
-
-    draft.serverId = serverId || draft.serverId;
-    draft.syncStatus = 'synced';
-    draft.updatedAt = Date.now();
-
-    await idbPut(DRAFT_STORE, draft);
-    return draft;
+    return await idbUpdateRecord(DRAFT_STORE, localId, (draft) => {
+        if (serverId) {
+            if (!draft.serverId) draft.serverId = serverId;
+            else if (String(draft.serverId) !== String(serverId)) {
+                console.warn(`[Inspection] markDraftSynced: keeping serverId ${draft.serverId}, ignoring ${serverId}`);
+            }
+        }
+        draft.syncStatus = 'synced';
+        draft.syncError = null;
+        draft.nextAttemptAt = 0;
+        draft.updatedAt = Date.now();
+    });
 }
 
 /**
@@ -421,11 +504,17 @@ async function queueInspectionPhoto(params) {
         syncStatus: 'pending',  // pending, uploading, synced, error
         retries: 0,
         maxRetries: 10,
-        errorMessage: null,
+        attempts: 0,
+        nextAttemptAt: 0,
+        errorMessage: params.errorMessage || null,
+        permanent: !!params.permanent,
         queuedAt: Date.now(),
         uploadedAt: null,
         serverPhotoId: null,
+        // Stable id sent as client_photo_id (/sync) and upload_id (/photos).
+        clientPhotoId: CLIENT_PHOTO_ID_RE.test(params.clientPhotoId || '') ? params.clientPhotoId : inspectionUuid(),
     };
+    if (params.syncStatus === 'error') photo.syncStatus = 'error';
 
     await idbPut(PHOTO_QUEUE_STORE, photo);
     console.log(`[Inspection] Photo queued: ${photo.id} for inspection ${photo.inspectionLocalId}, item=${photo.itemKey}`);
@@ -436,35 +525,35 @@ async function queueInspectionPhoto(params) {
  * Get a single queued photo by ID.
  */
 async function getQueuedPhoto(id) {
-    return await idbGet(PHOTO_QUEUE_STORE, id);
+    return await withClientPhotoIds(await idbGet(PHOTO_QUEUE_STORE, id));
 }
 
 /**
  * Get all photos queued for a specific inspection.
  */
 async function getPhotosForInspection(inspectionLocalId) {
-    return await idbGetByIndex(PHOTO_QUEUE_STORE, 'inspectionLocalId', inspectionLocalId);
+    return await withClientPhotoIds(await idbGetByIndex(PHOTO_QUEUE_STORE, 'inspectionLocalId', inspectionLocalId));
 }
 
 /**
  * Get all photos for a specific checklist item within an inspection.
  */
 async function getPhotosForItem(itemKey) {
-    return await idbGetByIndex(PHOTO_QUEUE_STORE, 'itemKey', itemKey);
+    return await withClientPhotoIds(await idbGetByIndex(PHOTO_QUEUE_STORE, 'itemKey', itemKey));
 }
 
 /**
  * Get all photos pending upload.
  */
 async function getPendingPhotos() {
-    return await idbGetByIndex(PHOTO_QUEUE_STORE, 'syncStatus', 'pending');
+    return await withClientPhotoIds(await idbGetByIndex(PHOTO_QUEUE_STORE, 'syncStatus', 'pending'));
 }
 
 /**
  * Get all photos that failed upload.
  */
 async function getFailedPhotos() {
-    return await idbGetByIndex(PHOTO_QUEUE_STORE, 'syncStatus', 'error');
+    return await withClientPhotoIds(await idbGetByIndex(PHOTO_QUEUE_STORE, 'syncStatus', 'error'));
 }
 
 /**
@@ -475,6 +564,7 @@ async function markPhotoUploading(id) {
     if (!photo) return null;
 
     photo.syncStatus = 'uploading';
+    photo.lastAttemptAt = Date.now();
     await idbPut(PHOTO_QUEUE_STORE, photo);
     return photo;
 }
@@ -526,6 +616,9 @@ async function retryPhoto(id) {
 
     photo.syncStatus = 'pending';
     photo.retries = 0;
+    photo.attempts = 0;
+    photo.nextAttemptAt = 0;
+    photo.permanent = false;
     photo.errorMessage = null;
 
     await idbPut(PHOTO_QUEUE_STORE, photo);
@@ -609,16 +702,21 @@ async function getNextSyncBatch(batchSize) {
 }
 
 /**
- * Reset all "uploading" items back to "pending" (e.g., after page reload).
- * Prevents items from getting stuck in uploading state.
+ * Reset stale "uploading" items back to "pending" (no progress for > 3 min).
+ * Fresh ones are left alone: another tab or the service worker may own them.
  */
 async function resetStuckUploads() {
     const photos = await idbGetAll(PHOTO_QUEUE_STORE);
+    const now = Date.now();
+    const isStale = (p) => p.syncStatus === 'uploading' &&
+        now - (p.lastAttemptAt || p.queuedAt || 0) > INSPECTION_STALE_UPLOADING_MS;
     let reset = 0;
     for (const photo of photos) {
-        if (photo.syncStatus === 'uploading') {
-            photo.syncStatus = 'pending';
-            await idbPut(PHOTO_QUEUE_STORE, photo);
+        if (isStale(photo)) {
+            await idbUpdateRecord(PHOTO_QUEUE_STORE, photo.id, (rec) => {
+                if (!isStale(rec)) return false;
+                rec.syncStatus = 'pending';
+            });
             reset++;
         }
     }
@@ -664,6 +762,7 @@ async function initInspectionOffline() {
     try {
         await openInspectionDB();
         if (inspectionDBReady) {
+            await withClientPhotoIds(await idbGetAll(PHOTO_QUEUE_STORE));
             await resetStuckUploads();
             await cleanupSyncedPhotos();
             const status = await getSyncQueueStatus();

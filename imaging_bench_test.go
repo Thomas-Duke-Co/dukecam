@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -56,8 +57,7 @@ func BenchmarkNewRequestPath(b *testing.B) {
 	dir := b.TempDir()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		p, err := ProcessUpload(data)
-		if err != nil || !p.Processed {
+		if _, uerr := inspectImage(data, 50<<20); uerr != nil {
 			b.Fatal("probe failed")
 		}
 		if err := SaveRaw(data, filepath.Join(dir, "full.jpg")); err != nil {
@@ -70,9 +70,13 @@ func BenchmarkNewRequestPath(b *testing.B) {
 func BenchmarkDeferredThumb(b *testing.B) {
 	data := bigJPEG(b)
 	dir := b.TempDir()
+	src := filepath.Join(dir, "orig.jpg")
+	if err := SaveRaw(data, src); err != nil {
+		b.Fatal(err)
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if err := MakeThumbFromBytes(data, filepath.Join(dir, "t.jpg"), 80); err != nil {
+		if err := renderThumbFile(context.Background(), src, filepath.Join(dir, "t.jpg"), 0); err != nil {
 			b.Fatal(err)
 		}
 	}

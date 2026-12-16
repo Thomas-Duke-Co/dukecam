@@ -79,6 +79,9 @@
     <div class="mt-4 space-y-2" id="upload-queue"></div>
 </div>
 
+<!-- Staff session (filled in from GET /api/session) -->
+<div id="staff-session" class="hidden px-4 pt-3 -mb-2 text-right text-xs text-gray-400"></div>
+
 <!-- Photo Gallery -->
 <div class="px-4 pb-6">
     <h2 class="text-lg font-bold text-duke-dark pt-4 mb-3">📸 Photos ({{.PhotoCount}})</h2>
@@ -189,7 +192,8 @@
 {{end}}
 
 {{define "scripts"}}
-<script src="/static/js/upload.js?v=9"></script>
+<script src="/static/js/sync_core.js?v=1"></script>
+<script src="/static/js/upload.js?v=10"></script>
 <script>
     var PROJECT_ID = {{.Project.ID}};
 
@@ -430,7 +434,7 @@
         if (idx < 0 || idx >= photos.length) return;
         currentPhoto = idx;
         var p = photos[idx];
-        document.getElementById('lb-img').src = p.url;
+        document.getElementById('lb-img').src = p.url + (p.v ? '?v=' + p.v : '');
         document.getElementById('lb-caption').textContent = p.caption || '';
         document.getElementById('lb-meta').textContent = p.worker + ' • ' + p.date + (p.tag ? ' • ' + p.tag : '');
         document.getElementById('lb-edit-panel').classList.add('hidden');
@@ -563,11 +567,16 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ direction: direction })
         }).then(function(res) {
-            if (!res.ok) throw new Error('Rotate failed');
+            if (!res.ok) {
+                return res.text().then(function(t) { throw new Error(serverMessage(t, res.status)); });
+            }
             return res.json();
-        }).then(function() {
-            // Force reload the image by busting cache
+        }).then(function(data) {
+            // Rotation is stored server-side (original untouched); bust caches with ?v=
             var ts = Date.now();
+            p.v = ts;
+            if (data && typeof data.rotation === 'number') p.rotation = data.rotation;
+            if (data && data.width) { p.width = data.width; p.height = data.height; }
             img.src = p.url + '?v=' + ts;
             img.style.opacity = '1';
 
@@ -600,8 +609,17 @@
 
         fetch('/api/photo/' + p.id, { method: 'DELETE' })
             .then(function(res) {
-                if (!res.ok) throw new Error('Delete failed');
-                return res.json();
+                if (res.ok) return res.json().catch(function() { return {}; });
+                return res.text().then(function(t) {
+                    var body = null;
+                    try { body = JSON.parse(t); } catch (e) { body = null; }
+                    if (res.status === 403 && body && body.error === 'staff_login_required') {
+                        var err = new Error(body.message || 'Deleting photos needs a Thomas Duke staff sign-in.');
+                        err.staffLogin = true;
+                        throw err;
+                    }
+                    throw new Error(serverMessage(t, res.status));
+                });
             })
             .then(function() {
                 var idx = currentPhoto;
@@ -655,6 +673,12 @@
                 showToast('Photo deleted', 'success');
             })
             .catch(function(err) {
+                if (err.staffLogin) {
+                    if (confirm('Deleting photos needs a Thomas Duke staff sign-in. Sign in now?')) {
+                        window.location.href = staffLoginUrl();
+                    }
+                    return;
+                }
                 showToast('Delete failed: ' + err.message, 'error');
             })
             .finally(function() {
@@ -828,25 +852,54 @@
         }, { passive: true });
     })();
 
-    // ─── Lightbox Swipe (mobile) ────────────────────────
-    (function() {
-        var body = document.getElementById('lb-body');
-        var startX = 0;
-        var startY = 0;
-        body.addEventListener('touchstart', function(e) {
-            startX = e.touches[0].clientX;
-            startY = e.touches[0].clientY;
-        }, { passive: true });
-        body.addEventListener('touchend', function(e) {
-            var dx = e.changedTouches[0].clientX - startX;
-            var dy = e.changedTouches[0].clientY - startY;
-            if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy)) return;
-            if (dx < 0 && currentPhoto < photos.length - 1) showPhoto(currentPhoto + 1);
-            if (dx > 0 && currentPhoto > 0) showPhoto(currentPhoto - 1);
-        }, { passive: true });
-    })();
+    // ─── Staff session ──────────────────────────────────
+    // Anyone can upload, caption and rotate; deleting needs a staff sign-in.
+    function staffLoginUrl() {
+        return '/staff/login?next=' + encodeURIComponent(location.pathname + location.search);
+    }
+
+    function serverMessage(text, status) {
+        try {
+            var j = JSON.parse(text);
+            if (j && (j.message || j.error)) return j.error === 'staff_login_required' ? (j.message || j.error) : (j.error || j.message);
+        } catch (e) { /* not JSON */ }
+        text = (text || '').trim();
+        return (text && text.length < 300 && text.charAt(0) !== '<') ? text : 'HTTP ' + status;
+    }
+
+    function renderStaffSession(session) {
+        var el = document.getElementById('staff-session');
+        var delBtn = document.getElementById('lb-delete-btn');
+        if (!el) return;
+        el.textContent = '';
+        if (session && session.staff) {
+            el.appendChild(document.createTextNode('Signed in as ' + (session.email || 'staff') + ' · '));
+            var out = document.createElement('a');
+            out.href = '/staff/logout';
+            out.className = 'underline hover:text-duke-teal';
+            out.textContent = 'Sign out';
+            el.appendChild(out);
+            if (delBtn) delBtn.classList.remove('hidden');
+        } else {
+            var link = document.createElement('a');
+            link.href = staffLoginUrl();
+            link.className = 'underline hover:text-duke-teal';
+            link.textContent = 'Staff sign-in';
+            el.appendChild(link);
+            if (delBtn) delBtn.classList.add('hidden');
+        }
+        el.classList.remove('hidden');
+    }
+
+    function loadStaffSession() {
+        fetch('/api/session', { cache: 'no-store', credentials: 'same-origin' })
+            .then(function(res) { return res.ok ? res.json() : null; })
+            .then(function(session) { if (session) renderStaffSession(session); })
+            .catch(function() { /* offline: leave Delete visible; the server still checks */ });
+    }
 
     // ─── Init ───────────────────────────────────────────
     loadSavedWorker();
+    loadStaffSession();
 </script>
 {{end}}

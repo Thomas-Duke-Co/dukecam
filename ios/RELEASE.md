@@ -1,6 +1,6 @@
 # DukeCam — TestFlight release runbook
 
-Mirrors the PropertyOS pipeline. Bead `claudecode-hrjgg`.
+Mirrors the PropertyOS pipeline.
 
 Passwords and the App Store Connect API key are kept out of this public repo. Set
 `ASC_KEY_ID` and `ASC_ISSUER_ID` in your shell before step 6.
@@ -25,8 +25,9 @@ Review, so no Guideline 3.2 issue. Public/unlisted listing is a later, separate 
 see `reference_apple_unlisted_distribution`.)
 
 ## Cut a build
-1. Bump `CFBundleVersion` in `DukeCam/Resources/Info.plist` (it's `$(CURRENT_PROJECT_VERSION)`;
-   set `CURRENT_PROJECT_VERSION` in project.yml or pass literally — build 1 shipped as 1).
+1. Bump `CURRENT_PROJECT_VERSION` in `project.yml` (Info.plist's `CFBundleVersion` is
+   `$(CURRENT_PROJECT_VERSION)`; don't edit the plist). Each TestFlight upload needs a
+   higher number than the last.
 2. Temp keychain (prompt-free codesign): create `/tmp/dukecam-ci.keychain-db` with a throwaway password,
    import the p12, `set-key-partition-list`, add to `list-keychains`.
 3. `xcodegen generate`

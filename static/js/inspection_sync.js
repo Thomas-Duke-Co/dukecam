@@ -18,11 +18,26 @@
 
 let _syncIsOnline = navigator.onLine;
 let _syncProcessing = false;
-let _syncActiveCount = 0;
-const _SYNC_MAX_CONCURRENT = 2;
-const _SYNC_RETRY_BASE_MS = 2000;
-const _SYNC_MAX_RETRIES = 8;
+let _syncWakeTimer = null;
+let _syncForceNext = false;
+const _SYNC_LOCK = 'dukecam-inspection-sync';
+const _SYNC_CORE_SRC = '/static/js/sync_core.js?v=1';
 const _SYNC_HEARTBEAT_INTERVAL = 30000; // 30s
+
+// sync_core.js is normally loaded by a <script> tag before this file.
+let _syncCorePromise = null;
+function ensureSyncCore() {
+    if (self.DukeCamSync) return Promise.resolve(self.DukeCamSync);
+    if (_syncCorePromise) return _syncCorePromise;
+    _syncCorePromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = _SYNC_CORE_SRC;
+        s.onload = () => (self.DukeCamSync ? resolve(self.DukeCamSync) : reject(new Error('sync core missing')));
+        s.onerror = () => { _syncCorePromise = null; reject(new Error('could not load sync core')); };
+        document.head.appendChild(s);
+    });
+    return _syncCorePromise;
+}
 
 // ─── Connectivity Detection ──────────────────────────────────────
 
@@ -94,7 +109,7 @@ function setSyncOnline(online) {
 
     if (online && wasOffline) {
         console.log('[InspSync] Connectivity restored — starting sync');
-        triggerSync();
+        triggerSync({ force: true });
     }
 }
 
@@ -221,36 +236,117 @@ async function updateSyncBadges() {
     }
 }
 
+let _syncThumbUrls = [];
+
 async function updateSyncItemsList(status) {
     const list = document.getElementById('sync-items-list');
     if (!list) return;
+    bindSyncItemActions(list);
 
-    const emptyState = document.getElementById('sync-empty-state');
     const total = status.pendingDrafts + status.pendingPhotos + status.errorDrafts + status.errorPhotos;
 
-    if (total === 0) {
+    _syncThumbUrls.forEach((u) => URL.revokeObjectURL(u));
+    _syncThumbUrls = [];
+
+    if (total === 0 && !status.uploadingPhotos) {
         list.innerHTML = '<div id="sync-empty-state" class="px-3 py-4 text-center text-xs text-gray-400">All synced — nothing pending</div>';
         return;
     }
 
     let html = '';
     if (status.pendingDrafts > 0) {
-        html += syncItemHTML('inspection', status.pendingDrafts + ' inspection draft' + (status.pendingDrafts !== 1 ? 's' : ''), 'pending');
+        html += syncItemHTML('inspection', status.pendingDrafts + ' checklist update' + (status.pendingDrafts !== 1 ? 's' : '') + ' waiting', 'pending');
     }
     if (status.pendingPhotos > 0) {
-        html += syncItemHTML('photo', status.pendingPhotos + ' photo' + (status.pendingPhotos !== 1 ? 's' : ''), 'pending');
+        html += syncItemHTML('photo', status.pendingPhotos + ' photo' + (status.pendingPhotos !== 1 ? 's' : '') + ' queued', 'pending');
     }
     if (status.uploadingPhotos > 0) {
         html += syncItemHTML('upload', status.uploadingPhotos + ' uploading...', 'syncing');
     }
-    if (status.errorDrafts > 0) {
-        html += syncItemHTML('error', status.errorDrafts + ' failed draft' + (status.errorDrafts !== 1 ? 's' : ''), 'error');
-    }
-    if (status.errorPhotos > 0) {
-        html += syncItemHTML('error', status.errorPhotos + ' failed photo' + (status.errorPhotos !== 1 ? 's' : ''), 'error');
+
+    // Failed items, one row each, with the server's message and Retry / Discard.
+    if (status.errorDrafts + status.errorPhotos > 0 && typeof idbGetAll === 'function') {
+        const drafts = (await idbGetAll(DRAFT_STORE)).filter((d) => d.syncStatus === 'error');
+        const photos = (await idbGetAll(PHOTO_QUEUE_STORE)).filter((p) => p.syncStatus === 'error');
+        for (const d of drafts) {
+            html += failedRowHTML('draft', d.localId, null,
+                'Checklist changes' + (d.propertyName && d.propertyName !== 'Unknown (offline)' ? ' · ' + d.propertyName : ''),
+                d.syncError || d.lastSyncError || 'Sync failed');
+        }
+        for (const p of photos) {
+            const url = typeof createPhotoThumbnail === 'function' ? createPhotoThumbnail(p) : null;
+            if (url) _syncThumbUrls.push(url);
+            html += failedRowHTML('photo', p.id, url, p.fileName || 'Photo', p.errorMessage || 'Upload failed');
+        }
     }
 
     list.innerHTML = html;
+}
+
+function failedRowHTML(kind, id, thumbUrl, title, message) {
+    const thumb = thumbUrl
+        ? `<img src="${thumbUrl}" alt="" class="w-9 h-9 rounded object-cover flex-shrink-0" />`
+        : '<span class="w-9 h-9 rounded bg-red-50 flex items-center justify-center flex-shrink-0 text-red-500">!</span>';
+    const safeId = escapeHtmlForSync(String(id));
+    return `<div class="px-3 py-2 flex items-center gap-2 text-xs">
+        ${thumb}
+        <div class="flex-1 min-w-0">
+            <div class="font-medium text-gray-700 truncate">${escapeHtmlForSync(title)}</div>
+            <div class="text-red-600 break-words">${escapeHtmlForSync(message)}</div>
+        </div>
+        <button type="button" data-sync-action="retry" data-sync-kind="${kind}" data-sync-id="${safeId}" class="px-2 py-1 rounded bg-duke-teal text-white font-semibold flex-shrink-0">Retry</button>
+        <button type="button" data-sync-action="discard" data-sync-kind="${kind}" data-sync-id="${safeId}" class="px-2 py-1 rounded bg-gray-100 text-gray-600 font-semibold flex-shrink-0">Discard</button>
+    </div>`;
+}
+
+function bindSyncItemActions(list) {
+    if (list.dataset.syncActionsBound) return;
+    list.dataset.syncActionsBound = '1';
+    list.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-sync-action]');
+        if (!btn) return;
+        const { syncAction, syncKind, syncId } = btn.dataset;
+        if (syncAction === 'retry') {
+            if (syncKind === 'photo') retrySyncPhoto(syncId);
+            else retrySyncDraft(syncId);
+        } else if (syncAction === 'discard') {
+            if (syncKind === 'photo') discardSyncPhoto(syncId);
+            else discardSyncDraft(syncId);
+        }
+    });
+}
+
+async function retrySyncPhoto(id) {
+    if (typeof retryPhoto === 'function') await retryPhoto(id);
+    await updateSyncBadges();
+    triggerSync({ force: true });
+}
+
+async function discardSyncPhoto(id) {
+    if (!confirm('Discard this photo? It has not been uploaded and will be removed from this device.')) return;
+    if (typeof deleteQueuedPhoto === 'function') await deleteQueuedPhoto(id);
+    const el = document.getElementById(`queued-photo-${id}`);
+    if (el) el.remove();
+    await updateSyncBadges();
+}
+
+async function retrySyncDraft(localId) {
+    if (typeof idbUpdateRecord !== 'function') return;
+    await idbUpdateRecord(DRAFT_STORE, localId, (d) => {
+        d.syncStatus = 'pending';
+        d.syncError = null;
+        d.syncAttempts = 0;
+        d.nextAttemptAt = 0;
+    });
+    await updateSyncBadges();
+    triggerSync({ force: true });
+}
+
+async function discardSyncDraft(localId) {
+    if (!confirm('Discard these unsynced checklist changes? They will be removed from this device.')) return;
+    if (typeof deleteInspectionDraft === 'function') await deleteInspectionDraft(localId);
+    if (window._currentDraftLocalId === localId) window._currentDraftLocalId = null;
+    await updateSyncBadges();
 }
 
 function syncItemHTML(icon, text, status) {
@@ -283,46 +379,53 @@ function toggleSyncDetails() {
     }
 }
 
-// Retry all failed sync items
+// Retry all failed sync items (including permanently rejected ones: the user asked)
 async function retrySyncAll() {
     if (typeof idbGetAll !== 'function') return;
 
     try {
-        // Reset failed drafts
         const drafts = await idbGetAll(DRAFT_STORE);
         for (const draft of drafts) {
             if (draft.syncStatus === 'error') {
-                draft.syncStatus = 'pending';
-                await idbPut(DRAFT_STORE, draft);
+                await idbUpdateRecord(DRAFT_STORE, draft.localId, (d) => {
+                    d.syncStatus = 'pending';
+                    d.syncError = null;
+                    d.syncAttempts = 0;
+                    d.nextAttemptAt = 0;
+                });
             }
         }
 
-        // Reset failed photos
         const photos = await idbGetAll(PHOTO_QUEUE_STORE);
         for (const photo of photos) {
-            if (photo.syncStatus === 'error') {
-                photo.syncStatus = 'pending';
-                photo.retries = 0;
-                photo.errorMessage = null;
-                await idbPut(PHOTO_QUEUE_STORE, photo);
-            }
+            if (photo.syncStatus === 'error') await retryPhoto(photo.id);
         }
 
         showSyncNotification('Retrying failed items...', 'success');
         await updateSyncBadges();
-        triggerSync();
+        triggerSync({ force: true });
     } catch (err) {
         console.error('[InspSync] retrySyncAll error:', err);
     }
 }
 
 // ─── Background Sync Processor ───────────────────────────────────
+// The actual engine lives in sync_core.js (shared with the service worker):
+//   - drafts created offline → POST /api/inspections/sync, one draft per request,
+//     photos split to stay under ~30 MB of base64, deduped by client_photo_id;
+//   - offline edits to an inspection that exists on the server → replayed
+//     against /api/inspections/:id/... (never /sync, serverId never replaced);
+//   - photos → POST /api/inspections/:id/photos with upload_id.
+// Retries back off exponentially (Retry-After honoured, 5 min cap); other 4xx
+// are permanent and shown with Retry / Discard. One tab (or the SW) at a time.
 
 /**
  * Main entry point — triggers a sync cycle.
- * Safe to call multiple times (guards against concurrent runs).
+ * Safe to call multiple times. opts.force skips the post-error pause
+ * (used when connectivity returns or the user taps Retry).
  */
-function triggerSync() {
+function triggerSync(opts) {
+    if (opts && opts.force) _syncForceNext = true;
     if (!_syncIsOnline) {
         console.log('[InspSync] Offline — skipping sync');
         return;
@@ -331,274 +434,106 @@ function triggerSync() {
         console.log('[InspSync] Sync already in progress');
         return;
     }
-    _syncProcessing = true;
-    processSyncQueue().finally(() => {
-        _syncProcessing = false;
-    });
-}
-
-/**
- * Process the sync queue: drafts first, then photos.
- * Uses concurrent workers up to _SYNC_MAX_CONCURRENT.
- */
-async function processSyncQueue() {
-    if (typeof getNextSyncBatch !== 'function') {
-        console.warn('[InspSync] Storage layer not loaded (inspection-offline.js missing?)');
+    if (typeof inspectionDBReady === 'undefined' || !inspectionDBReady) {
+        console.warn('[InspSync] Storage layer not ready (inspection-offline.js missing?)');
         return;
     }
+    _syncProcessing = true;
+    if (_syncWakeTimer) { clearTimeout(_syncWakeTimer); _syncWakeTimer = null; }
+    const force = _syncForceNext;
+    _syncForceNext = false;
 
+    ensureSyncCore()
+        .then((Core) => Core.withLock(_SYNC_LOCK, {}, () => processSyncQueue(Core, force)))
+        .catch((err) => console.error('[InspSync] Sync cycle failed:', err))
+        .finally(() => {
+            _syncProcessing = false;
+            if (_syncForceNext) triggerSync();
+        });
+}
+
+const _syncHooks = {
+    onPhotoUploading() {
+        updateSyncBadges();
+    },
+    onPhotoSynced(photo, data) {
+        console.log(`[InspSync] Photo ${photo.id} synced${data && data.id ? ' → server ID ' + data.id : ''}`);
+        // Replace the queued thumbnail with the real one
+        const queuedEl = document.getElementById(`queued-photo-${photo.id}`);
+        if (!queuedEl) return;
+        const thumbUrl = (data && data.thumb_url) || (data && data.id ? `/api/inspections/photos/${data.id}/thumb` : null);
+        if (thumbUrl) {
+            queuedEl.className = 'flex-shrink-0 rounded-lg overflow-hidden border border-gray-200';
+            queuedEl.innerHTML = `<img src="${escapeHtmlForSync(thumbUrl)}" alt="Photo" loading="lazy" class="w-16 h-16 object-cover" />`;
+            if (data.id && typeof openLightbox === 'function') {
+                queuedEl.onclick = function() { openLightbox(data.id); };
+                queuedEl.style.cursor = 'pointer';
+            }
+        } else {
+            queuedEl.className = 'flex-shrink-0 rounded-lg overflow-hidden border border-gray-200 relative';
+            const overlay = queuedEl.querySelector('.absolute');
+            if (overlay) overlay.remove();
+        }
+    },
+    onPhotoFailed(photo) {
+        markQueuedThumbFailed(photo);
+        showSyncNotification(`Photo not uploaded: ${photo.errorMessage || 'upload failed'}`, 'error');
+    },
+    onDraftError(draft, message) {
+        showSyncNotification(`Checklist changes not synced: ${message}`, 'error');
+    },
+};
+
+/** Keep a failed photo visible on the item, with its error and a discard button. */
+function markQueuedThumbFailed(photo) {
+    const el = document.getElementById(`queued-photo-${photo.id}`);
+    if (!el) return;
+    el.className = 'flex-shrink-0 rounded-lg overflow-hidden border-2 border-red-400 relative';
+    el.title = photo.errorMessage || 'Upload failed';
+    const overlay = el.querySelector('.absolute');
+    if (overlay) overlay.remove();
+    const img = el.querySelector('img');
+    if (img) img.classList.remove('opacity-75');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'absolute top-0 right-0 w-5 h-5 bg-red-600 text-white text-[11px] leading-5 text-center rounded-bl';
+    btn.title = 'Discard failed photo';
+    btn.textContent = '×';
+    btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        discardSyncPhoto(photo.id);
+    });
+    el.appendChild(btn);
+}
+
+async function processSyncQueue(Core, force) {
     console.log('[InspSync] Processing sync queue...');
-    const batch = await getNextSyncBatch(10);
-
-    // ── Phase 1: Sync draft inspections via batch endpoint ──
-    if (batch.drafts.length > 0) {
-        await syncDraftBatch(batch.drafts);
-    }
-
-    // ── Phase 2: Upload queued photos one at a time ──
-    if (batch.photos.length > 0) {
-        await syncPhotoBatch(batch.photos);
-    }
-
+    const result = await Core.runInspectionSync(inspectionDB, _syncHooks, { force });
     await updateSyncBadges();
 
-    // Check if more work remains
-    const remaining = await getNextSyncBatch(1);
-    if (remaining.drafts.length > 0 || remaining.photos.length > 0) {
-        console.log('[InspSync] More items in queue — scheduling next cycle');
-        setTimeout(triggerSync, 1000);
-    } else {
+    if (result.offline) {
+        setSyncOnline(false);
+        setTimeout(checkConnectivity, 5000);
+    }
+    scheduleNextSync(result);
+
+    if (!result.hasPending && !result.paused) {
         console.log('[InspSync] Sync queue empty');
-        // Show brief "all synced" notification
         const status = await getSyncQueueStatus();
-        if (!status.hasErrors) {
+        if (!status.hasErrors && result.didWork) {
             showSyncNotification('All changes synced ✓', 'success');
         }
+    } else {
+        console.log(`[InspSync] Work remaining — next attempt in ${Math.round(((result.nextWakeAt || Date.now()) - Date.now()) / 1000)}s`);
     }
 }
 
-/**
- * Sync a batch of draft inspections via POST /api/inspections/sync.
- * The server handles idempotency via client_id.
- */
-async function syncDraftBatch(drafts) {
-    console.log(`[InspSync] Syncing ${drafts.length} draft(s)...`);
-
-    // Build the batch payload
-    const inspections = [];
-    for (const draft of drafts) {
-        try {
-            // Convert draft to SyncInspection format
-            const syncInsp = {
-                client_id: draft.localId,
-                template_id: draft.templateId || undefined,
-                property_id: draft.propertyId,
-                property_name: draft.propertyName,
-                building_id: draft.buildingId || undefined,
-                unit_id: draft.unitId || undefined,
-                inspector_id: draft.inspectorId || undefined,
-                inspector_name: draft.inspectorName,
-                notes: draft.notes || undefined,
-                complete: draft.status === 'completed',
-                responses: [],
-                adhoc_items: [],
-                photos: [],
-            };
-
-            // Convert responses map to array
-            if (draft.responses) {
-                for (const [key, resp] of Object.entries(draft.responses)) {
-                    if (key.startsWith('item_')) {
-                        const itemId = parseInt(key.replace('item_', ''));
-                        if (itemId > 0 && resp.status) {
-                            syncInsp.responses.push({
-                                item_id: itemId,
-                                status: resp.status,
-                                notes: resp.notes || undefined,
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Convert adhoc items
-            if (draft.adhocItems && draft.adhocItems.length > 0) {
-                for (const adhoc of draft.adhocItems) {
-                    syncInsp.adhoc_items.push({
-                        label: adhoc.label,
-                        category_name: adhoc.categoryName || 'Ad-hoc Items',
-                        status: adhoc.status || undefined,
-                    });
-                }
-            }
-
-            // Include any queued photos as base64
-            const draftPhotos = await getPhotosForInspection(draft.localId);
-            for (const photo of draftPhotos) {
-                if (photo.syncStatus !== 'synced' && photo.blob) {
-                    const base64 = arrayBufferToBase64(photo.blob);
-                    const syncPhoto = {
-                        client_photo_id: photo.id,
-                        filename: photo.fileName,
-                        content_type: photo.mimeType || 'image/jpeg',
-                        data_base64: base64,
-                        caption: photo.caption || undefined,
-                        lat: photo.lat || undefined,
-                        lng: photo.lng || undefined,
-                    };
-
-                    // Link to item or adhoc
-                    if (photo.itemId) syncPhoto.item_id = photo.itemId;
-                    if (photo.adhocItemId != null) syncPhoto.adhoc_index = photo.adhocItemId;
-
-                    syncInsp.photos.push(syncPhoto);
-                }
-            }
-
-            inspections.push({ draft, syncInsp, photos: draftPhotos });
-        } catch (err) {
-            console.error(`[InspSync] Failed to prepare draft ${draft.localId}:`, err);
-        }
-    }
-
-    if (inspections.length === 0) return;
-
-    try {
-        const resp = await fetch('/api/inspections/sync', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ inspections: inspections.map(i => i.syncInsp) }),
-        });
-
-        if (!resp.ok) {
-            throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
-        }
-
-        const result = await resp.json();
-        console.log('[InspSync] Batch sync result:', result.summary);
-
-        // Process results
-        for (let i = 0; i < result.results.length; i++) {
-            const r = result.results[i];
-            const inspData = inspections[i];
-
-            if (r.status === 'created' || r.status === 'duplicate') {
-                // Mark draft as synced
-                await markDraftSynced(inspData.draft.localId, r.inspection_id);
-
-                // Mark associated photos as synced
-                for (const photo of inspData.photos) {
-                    await markPhotoSynced(photo.id, null);
-                }
-
-                console.log(`[InspSync] Draft ${r.client_id} → ${r.status} (inspection_id=${r.inspection_id})`);
-            } else if (r.status === 'error') {
-                console.error(`[InspSync] Draft ${r.client_id} sync error: ${r.error}`);
-                // Mark draft as error
-                inspData.draft.syncStatus = 'error';
-                await idbPut(DRAFT_STORE, inspData.draft);
-            }
-        }
-    } catch (err) {
-        console.error('[InspSync] Batch sync request failed:', err);
-
-        // Mark all drafts back to pending with retry delay
-        for (const inspData of inspections) {
-            inspData.draft.syncStatus = 'pending';
-            await idbPut(DRAFT_STORE, inspData.draft);
-        }
-
-        // If network error, mark offline
-        if (err.message && (err.message.includes('Network') || err.message.includes('Failed to fetch'))) {
-            setSyncOnline(false);
-        }
-    }
-}
-
-/**
- * Upload queued photos one at a time with retry logic.
- * For photos attached to live (already server-synced) inspections.
- */
-async function syncPhotoBatch(photos) {
-    console.log(`[InspSync] Uploading ${photos.length} queued photo(s)...`);
-
-    for (const photo of photos) {
-        if (!_syncIsOnline) {
-            console.log('[InspSync] Lost connectivity — stopping photo sync');
-            break;
-        }
-
-        // Skip photos for drafts that aren't synced yet (they'll go with the batch)
-        if (photo.inspectionLocalId && !photo.inspectionServerId) {
-            const draft = await getInspectionDraft(photo.inspectionLocalId);
-            if (draft && draft.syncStatus !== 'synced') {
-                continue; // Will be included in draft batch
-            }
-        }
-
-        try {
-            await markPhotoUploading(photo.id);
-            await updateSyncBadges();
-
-            const serverId = photo.inspectionServerId;
-            if (!serverId) {
-                console.warn(`[InspSync] Photo ${photo.id} has no server inspection ID — skipping`);
-                await markPhotoError(photo.id, 'No server inspection ID');
-                continue;
-            }
-
-            // Build form data for upload
-            const blob = new Blob([photo.blob], { type: photo.mimeType || 'image/jpeg' });
-            const formData = new FormData();
-            formData.append('file', blob, photo.fileName);
-
-            if (photo.itemId) {
-                formData.append('item_id', photo.itemId);
-            } else if (photo.adhocItemId) {
-                formData.append('adhoc_item_id', photo.adhocItemId);
-            }
-            if (photo.caption) {
-                formData.append('caption', photo.caption);
-            }
-
-            const resp = await fetch(`/api/inspections/${serverId}/photos`, {
-                method: 'POST',
-                body: formData,
-            });
-
-            if (resp.ok) {
-                const data = await resp.json();
-                await markPhotoSynced(photo.id, data.id);
-                console.log(`[InspSync] Photo ${photo.id} uploaded → server ID ${data.id}`);
-
-                // Update UI: replace queued thumbnail with real one
-                const queuedEl = document.getElementById(`queued-photo-${photo.id}`);
-                if (queuedEl && data.thumb_url) {
-                    queuedEl.className = 'flex-shrink-0 rounded-lg overflow-hidden border border-gray-200';
-                    queuedEl.innerHTML = `<img src="${data.thumb_url}" alt="Photo" loading="lazy" class="w-16 h-16 object-cover" />`;
-                    if (data.id) {
-                        queuedEl.onclick = function() { openLightbox(data.id); };
-                        queuedEl.style.cursor = 'pointer';
-                    }
-                }
-            } else if (resp.status === 409) {
-                // Duplicate — already uploaded
-                console.log(`[InspSync] Photo ${photo.id} already exists on server`);
-                await markPhotoSynced(photo.id, null);
-            } else {
-                throw new Error(`HTTP ${resp.status}`);
-            }
-        } catch (err) {
-            console.error(`[InspSync] Photo upload failed for ${photo.id}:`, err);
-            await markPhotoError(photo.id, err.message);
-
-            // Exponential backoff before next photo
-            const retryCount = (photo.retries || 0) + 1;
-            const delay = _SYNC_RETRY_BASE_MS * Math.pow(2, Math.min(retryCount - 1, 5));
-            console.log(`[InspSync] Photo retry ${retryCount} — waiting ${Math.round(delay / 1000)}s`);
-            await new Promise(r => setTimeout(r, delay));
-        }
-    }
+/** Wake up when the earliest backoff expires (no fixed 1-second retry loop). */
+function scheduleNextSync(result) {
+    if (_syncWakeTimer) { clearTimeout(_syncWakeTimer); _syncWakeTimer = null; }
+    if (!result || !result.hasPending) return;
+    const delay = Math.min(5 * 60 * 1000 + 1000, Math.max(1000, (result.nextWakeAt || 0) - Date.now()));
+    _syncWakeTimer = setTimeout(() => { _syncWakeTimer = null; triggerSync(); }, delay);
 }
 
 // ─── HTMX Offline Interceptor ────────────────────────────────────
@@ -654,7 +589,8 @@ document.addEventListener('htmx:beforeRequest', function(evt) {
 
 document.addEventListener('htmx:sendError', function(evt) {
     console.warn('[InspSync] HTMX sendError — network failure, routing to offline queue');
-    handleFetchFailureFallback(evt);
+    // Tell the global error handler in base.html not to toast this one too.
+    if (handleFetchFailureFallback(evt)) evt.detail.dukecamHandled = true;
 });
 
 document.addEventListener('htmx:responseError', function(evt) {
@@ -663,48 +599,44 @@ document.addEventListener('htmx:responseError', function(evt) {
     // Don't intercept 4xx — those are client errors that should surface normally
     if (status === 0 || status >= 500) {
         console.warn('[InspSync] HTMX responseError (status=' + status + ') — routing to offline queue');
-        handleFetchFailureFallback(evt);
+        if (handleFetchFailureFallback(evt)) evt.detail.dukecamHandled = true;
     }
 });
 
+/** Returns true when the failed request was routed to the offline queue. */
 function handleFetchFailureFallback(evt) {
     const el = evt.detail.elt;
     const path = evt.detail.pathInfo?.requestPath || evt.detail.requestConfig?.path || '';
     const method = (evt.detail.requestConfig?.verb || 'GET').toUpperCase();
+    const status = evt.detail.xhr?.status || 0;
 
-    if (method !== 'POST') return;
+    if (method !== 'POST') return false;
 
-    // Mark connectivity as degraded so subsequent requests go offline immediately
-    if (_syncIsOnline) {
+    const statusMatch = path.match(/\/api\/inspections\/(\d+)\/item\/(\d+)\/status/);
+    const adhocStatusMatch = path.match(/\/api\/inspections\/(\d+)\/adhoc\/(\d+)\/status/);
+    const adhocMatch = path.match(/\/api\/inspections\/(\d+)\/adhoc$/);
+    const completeMatch = path.match(/\/api\/inspections\/(\d+)\/complete/);
+    if (!statusMatch && !adhocStatusMatch && !adhocMatch && !completeMatch) return false;
+
+    // Network-level failure: mark connectivity as degraded so subsequent
+    // requests go offline immediately. (A 5xx means the server is reachable.)
+    if (status === 0 && _syncIsOnline) {
         setSyncOnline(false);
         // Schedule a connectivity check to recover once server is reachable
         setTimeout(checkConnectivity, 5000);
     }
 
     // Route to the same offline handlers used by the beforeRequest interceptor
-    const statusMatch = path.match(/\/api\/inspections\/(\d+)\/item\/(\d+)\/status/);
     if (statusMatch) {
         handleOfflineStatusUpdate(parseInt(statusMatch[1]), parseInt(statusMatch[2]), false, el);
-        return;
-    }
-
-    const adhocStatusMatch = path.match(/\/api\/inspections\/(\d+)\/adhoc\/(\d+)\/status/);
-    if (adhocStatusMatch) {
+    } else if (adhocStatusMatch) {
         handleOfflineStatusUpdate(parseInt(adhocStatusMatch[1]), parseInt(adhocStatusMatch[2]), true, el);
-        return;
-    }
-
-    const adhocMatch = path.match(/\/api\/inspections\/(\d+)\/adhoc$/);
-    if (adhocMatch) {
+    } else if (adhocMatch) {
         handleOfflineAdhocCreate(parseInt(adhocMatch[1]), el);
-        return;
-    }
-
-    const completeMatch = path.match(/\/api\/inspections\/(\d+)\/complete/);
-    if (completeMatch) {
+    } else {
         showSyncNotification('Server unreachable — cannot complete inspection. Will retry when connected.', 'error');
-        return;
     }
+    return true;
 }
 
 async function handleOfflineStatusUpdate(inspectionId, itemId, isAdhoc, el) {
@@ -852,22 +784,26 @@ function applyOptimisticStatusUI(itemId, isAdhoc, status) {
 
 /**
  * Upload an inspection photo with offline fallback.
- * If online, attempts direct upload. If offline (or direct fails),
- * queues the photo in IndexedDB for background sync.
+ * If online, attempts a direct upload (with upload_id, so a retry after a lost
+ * response can't duplicate it). Network/server trouble queues it in IndexedDB
+ * for background sync; a permanent rejection (e.g. 413/415) is kept as a failed
+ * photo with the server's message so the user can see and discard it.
  *
  * @param {number} inspectionId - Server inspection ID
  * @param {number} itemId - Item/adhoc item ID
  * @param {boolean} isAdhoc - Whether this is an adhoc item
  * @param {File} file - The photo file
- * @returns {Promise<Object|null>} Server response or null if queued
+ * @returns {Promise<Object|null>} Server response or null if queued / failed
  */
 async function uploadInspectionPhotoOffline(inspectionId, itemId, isAdhoc, file) {
     const itemPrefix = isAdhoc ? 'adhoc' : 'item';
     const itemEl = document.getElementById(`${itemPrefix}-${itemId}`);
+    const clientPhotoId = typeof inspectionUuid === 'function' ? inspectionUuid() : (crypto.randomUUID ? crypto.randomUUID() : null);
+    let failure = null; // { message, permanent }
 
     if (_syncIsOnline) {
-        // Try direct upload first
         try {
+            const Core = await ensureSyncCore();
             const formData = new FormData();
             formData.append('file', file);
             if (isAdhoc) {
@@ -875,16 +811,16 @@ async function uploadInspectionPhotoOffline(inspectionId, itemId, isAdhoc, file)
             } else {
                 formData.append('item_id', itemId);
             }
+            if (clientPhotoId) formData.append('upload_id', clientPhotoId);
 
-            const resp = await fetch(`/api/inspections/${inspectionId}/photos`, {
+            const outcome = await Core.fetchOutcome(`/api/inspections/${inspectionId}/photos`, {
                 method: 'POST',
                 body: formData,
-            });
+            }, Core.timeoutForBytes(file.size));
 
-            if (resp.ok) {
-                return await resp.json();
-            }
-            throw new Error(`HTTP ${resp.status}`);
+            if (outcome.kind === 'ok') return outcome.data || {};
+            failure = { message: outcome.message, permanent: outcome.kind === 'permanent' };
+            console.warn(`[InspSync] Direct photo upload failed (${outcome.status}): ${outcome.message}`);
         } catch (err) {
             console.warn('[InspSync] Direct photo upload failed, queuing:', err.message);
         }
@@ -896,14 +832,25 @@ async function uploadInspectionPhotoOffline(inspectionId, itemId, isAdhoc, file)
         return null;
     }
 
-    const queuedPhoto = await queueInspectionPhoto({
-        inspectionLocalId: null,
-        inspectionServerId: inspectionId,
-        itemKey: `${itemPrefix}_${itemId}`,
-        itemId: isAdhoc ? null : itemId,
-        adhocItemId: isAdhoc ? itemId : null,
-        file: file,
-    });
+    let queuedPhoto;
+    try {
+        queuedPhoto = await queueInspectionPhoto({
+            inspectionLocalId: null,
+            inspectionServerId: inspectionId,
+            itemKey: `${itemPrefix}_${itemId}`,
+            itemId: isAdhoc ? null : itemId,
+            adhocItemId: isAdhoc ? itemId : null,
+            file: file,
+            clientPhotoId,
+            syncStatus: failure && failure.permanent ? 'error' : 'pending',
+            permanent: !!(failure && failure.permanent),
+            errorMessage: failure ? failure.message : null,
+        });
+    } catch (err) {
+        console.error('[InspSync] Could not queue photo:', err);
+        showSyncNotification(`Photo not saved: ${failure ? failure.message : err.message}`, 'error');
+        return null;
+    }
 
     if (queuedPhoto) {
         // Show offline thumbnail preview
@@ -934,28 +881,25 @@ async function uploadInspectionPhotoOffline(inspectionId, itemId, isAdhoc, file)
             }
         }
 
-        showSyncNotification('Photo saved offline — will upload when connected', 'warning');
+        if (failure && failure.permanent) {
+            markQueuedThumbFailed(queuedPhoto);
+            showSyncNotification(`Photo not uploaded: ${failure.message}`, 'error');
+            await updateSyncBadges();
+            return null;
+        }
+
+        showSyncNotification(failure ? `Upload failed (${failure.message}) — will retry` : 'Photo saved offline — will upload when connected', 'warning');
         await updateSyncBadges();
 
-        // Request background sync
+        // Request background sync, and retry from this page after the usual backoff
         requestBackgroundSync();
+        if (_syncIsOnline) setTimeout(triggerSync, 5000);
     }
 
     return null;
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────
-
-function arrayBufferToBase64(buffer) {
-    let binary = '';
-    const bytes = new Uint8Array(buffer);
-    const chunkSize = 8192;
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-        const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-        binary += String.fromCharCode.apply(null, chunk);
-    }
-    return btoa(binary);
-}
 
 function escapeHtmlForSync(str) {
     const div = document.createElement('div');

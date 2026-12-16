@@ -1,6 +1,7 @@
 package main
 
 import (
+	neturl "net/url"
 	"fmt"
 	"log"
 	"net/http"
@@ -25,16 +26,9 @@ func (a *App) GenerateShareLink(c echo.Context) error {
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to generate link"})
 	}
 
-	// Build absolute URL — prefer X-Forwarded-Host for reverse-proxied deployments
-	host := c.Request().Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = c.Request().Host
-	}
-	scheme := "https"
-	if c.Request().TLS == nil && (host == "localhost" || strings.HasPrefix(host, "localhost:")) {
-		scheme = "http"
-	}
-	url := fmt.Sprintf("%s://%s/share/inspection/%s", scheme, host, token)
+	// Absolute URL from the configured public base, never from request headers
+	// (X-Forwarded-Host / Host are client-controlled).
+	url := fmt.Sprintf("%s/share/inspection/%s", strings.TrimSuffix(a.config.BaseURL, "/"), token)
 
 	return c.JSON(http.StatusOK, map[string]string{
 		"url":   url,
@@ -115,11 +109,14 @@ func (a *App) PrintInspectionPage(c echo.Context) error {
 		}
 	}
 
-	host := c.Request().Header.Get("X-Forwarded-Host")
-	if host == "" {
-		host = c.Request().Host
-	}
-
 	c.Response().Header().Set("Content-Type", "text/html; charset=utf-8")
-	return c.HTML(http.StatusOK, renderPrintHTML(checklist, photosByItem, host))
+	return c.HTML(http.StatusOK, renderPrintHTML(checklist, photosByItem, publicHost(a.config.BaseURL)))
+}
+
+// publicHost returns the host part of the configured public base URL.
+func publicHost(baseURL string) string {
+	if u, err := neturl.Parse(baseURL); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(baseURL, "https://"), "http://")
 }

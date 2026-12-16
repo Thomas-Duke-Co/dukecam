@@ -16,9 +16,19 @@ import (
 func (a *App) CreateInspectionHandler(c echo.Context) error {
 	ctx := c.Request().Context()
 
+	// The iPhone app sends its draft's UUID as client_id; a retry after a lost
+	// response must land on the inspection the first attempt created.
+	clientID := cleanUploadID(c.FormValue("client_id"))
+	if clientID != nil {
+		if existing, err := a.db.LookupSyncKey(ctx, *clientID); err == nil && existing != nil {
+			c.Response().Header().Set("HX-Redirect", fmt.Sprintf("/inspection/%d", *existing))
+			return c.NoContent(http.StatusOK)
+		}
+	}
+
 	templateIDStr := c.FormValue("template_id")
 	propertyIDStr := c.FormValue("property_id")
-	propertyName := c.FormValue("property_name")
+	propertyName := truncate(strings.TrimSpace(c.FormValue("property_name")), 300)
 	buildingIDStr := c.FormValue("building_id")
 	unitIDStr := c.FormValue("unit_id")
 	notes := c.FormValue("notes")
@@ -57,11 +67,23 @@ func (a *App) CreateInspectionHandler(c echo.Context) error {
 		inspectorIDPtr = &inspectorID
 	}
 
+	inspectorName = truncate(inspectorName, 200)
+
 	insp, err := a.db.CreateInspection(ctx, templateID, propertyID, propertyName,
 		buildingID, unitID, inspectorIDPtr, inspectorName, notesPtr)
 	if err != nil {
 		log.Printf("create inspection error: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to create inspection")
+	}
+	if clientID != nil {
+		if err := a.db.InsertSyncKey(ctx, *clientID, insp.ID); err != nil {
+			log.Printf("create inspection: recording client_id %s: %v", *clientID, err)
+		}
+		// A concurrent retry may have created its own; answer with the winner.
+		if winner, err := a.db.LookupSyncKey(ctx, *clientID); err == nil && winner != nil && *winner != insp.ID {
+			c.Response().Header().Set("HX-Redirect", fmt.Sprintf("/inspection/%d", *winner))
+			return c.NoContent(http.StatusOK)
+		}
 	}
 
 	// HTMX redirect to the conduct page
@@ -375,8 +397,23 @@ func (a *App) CreateAdhocItemHandler(c echo.Context) error {
 		descPtr = &d
 	}
 
-	item, err := a.db.CreateAdhocItem(ctx, inspectionID, label, categoryName, descPtr)
+	// An offline replay sends the item's client id: answer a repeat with the
+	// item the first attempt created instead of adding it twice.
+	clientID := cleanUploadID(c.FormValue("client_id"))
+	if clientID != nil {
+		if id, err := a.db.GetAdhocItemIDByClientID(ctx, inspectionID, *clientID); err == nil {
+			return a.renderExistingAdhocItem(c, inspectionID, id, categoryName)
+		}
+	}
+
+	label = truncate(label, 300)
+	item, err := a.db.CreateAdhocItem(ctx, inspectionID, label, categoryName, descPtr, clientID)
 	if err != nil {
+		if clientID != nil && isUniqueViolation(err) {
+			if id, e2 := a.db.GetAdhocItemIDByClientID(ctx, inspectionID, *clientID); e2 == nil {
+				return a.renderExistingAdhocItem(c, inspectionID, id, categoryName)
+			}
+		}
 		log.Printf("create adhoc item error: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to add item")
 	}
@@ -491,6 +528,7 @@ func (a *App) DeleteAdhocItemHandler(c echo.Context) error {
 		log.Printf("delete adhoc item error: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to delete item")
 	}
+	auditLog(c, "adhoc_item.delete", map[string]interface{}{"id": adhocID, "inspection": inspectionID})
 
 	// Return empty (HTMX will remove the element) + updated progress
 	stats, _ := a.db.GetInspectionStats(ctx, inspectionID)
@@ -657,3 +695,15 @@ func renderChecklistItemHTML(inspectionID int, item InspectionChecklistItem, pho
 	)
 }
 
+
+// renderExistingAdhocItem answers a repeated ad-hoc create with the stored item.
+func (a *App) renderExistingAdhocItem(c echo.Context, inspectionID, adhocID int, categoryName string) error {
+	ctx := c.Request().Context()
+	item, err := a.db.GetAdhocItem(ctx, inspectionID, adhocID)
+	if err != nil {
+		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to load item")
+	}
+	photos, _ := a.db.GetInspectionPhotosByAdhocItem(ctx, inspectionID, adhocID)
+	stats, _ := a.db.GetInspectionStats(ctx, inspectionID)
+	return c.HTML(http.StatusOK, renderChecklistItemHTML(inspectionID, *item, photos, categoryName)+renderProgressBarHTML(stats))
+}

@@ -1,28 +1,56 @@
 /**
- * DukeCam Upload Engine v2
- * 
- * Bulletproof upload with:
- * - IndexedDB queue (survives browser close)
- * - Fallback direct upload if IndexedDB unavailable
- * - Automatic retry with exponential backoff
- * - Multi-file concurrent upload
- * - Progress tracking per file
- * - Offline detection & resume
- * - Visibility change detection (camera return fallback)
- * - Never blocks upload — worker optional
+ * DukeCam Upload Engine v3
+ *
+ * - IndexedDB queue (survives browser close); direct upload if IndexedDB is unavailable
+ * - Every POST /api/upload carries a stable upload_id, so retries never duplicate
+ * - Retries network errors, timeouts, 408, 429 and 5xx with exponential backoff +
+ *   jitter (honours Retry-After, capped at 5 min). Backoff is persisted
+ *   (nextAttemptAt) and the picker skips items that aren't due yet.
+ * - Any other 4xx is permanent: the item is marked failed with the server's
+ *   message and gets Retry / Discard buttons. Nothing is ever silently dropped.
+ * - One tab at a time: the queue runs under the 'dukecam-upload-queue' Web Lock.
+ *   'uploading' items are only reset when stale (no progress for > 3 min).
+ * - Finished items (and their bytes) are deleted; Discard deletes a failed item.
+ *
+ * Shared retry/IndexedDB helpers live in sync_core.js (also used by sw.js).
  */
 
 const DB_NAME = 'dukecam';
 const DB_VERSION = 3;
 const STORE_NAME = 'upload_queue';
 const MAX_CONCURRENT = 2;
-const MAX_RETRIES = 10;
-const RETRY_BASE_MS = 2000;
+const UPLOAD_LOCK = 'dukecam-upload-queue';
+const CORE_SRC = '/static/js/sync_core.js?v=1';
+const STALL_TIMEOUT_MS = 90000;       // abort an upload that makes no progress for 90s
+const PROGRESS_PERSIST_MS = 20000;    // write lastProgressAt at most every 20s
 
 let db = null;
 let dbAvailable = false;
-let activeUploads = 0;
-let isProcessing = false;
+
+const inFlight = new Set();     // queue ids uploading in THIS tab
+let lockRequested = false;      // this tab has a pending/held lock request
+let kickPending = false;        // something changed since the loop last looked
+let loopKick = null;            // wakes the running loop
+let wakeTimer = null;           // next backoff expiry
+let queuePausedUntil = 0;       // queue-wide pause after network errors / server busy
+let queueFailStreak = 0;
+const previewUrls = new Map();  // queue id -> object URL
+
+// sync_core.js is normally loaded by a <script> tag before this file; load it
+// on demand if a cached page didn't include it.
+let _corePromise = null;
+function ensureCore() {
+    if (self.DukeCamSync) return Promise.resolve(self.DukeCamSync);
+    if (_corePromise) return _corePromise;
+    _corePromise = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = CORE_SRC;
+        s.onload = () => (self.DukeCamSync ? resolve(self.DukeCamSync) : reject(new Error('sync core missing')));
+        s.onerror = () => { _corePromise = null; reject(new Error('could not load sync core')); };
+        document.head.appendChild(s);
+    });
+    return _corePromise;
+}
 
 // ─── Batch progress tracker ──────────────────────────────────────
 // Tracks per-batch counts (selected/queued/uploaded/failed) and renders
@@ -158,59 +186,19 @@ async function openDB() {
     }
 }
 
-function dbPut(item) {
-    if (!dbAvailable) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-        try {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            tx.objectStore(STORE_NAME).put(item);
-            tx.oncomplete = () => resolve();
-            tx.onerror = (e) => { console.error('[DukeCam] dbPut error:', e.target.error); reject(e.target.error); };
-        } catch (err) {
-            console.error('[DukeCam] dbPut exception:', err);
-            reject(err);
-        }
-    });
-}
-
-function dbDelete(id) {
-    if (!dbAvailable) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-        try {
-            const tx = db.transaction(STORE_NAME, 'readwrite');
-            tx.objectStore(STORE_NAME).delete(id);
-            tx.oncomplete = () => resolve();
-            tx.onerror = (e) => reject(e.target.error);
-        } catch (err) {
-            console.error('[DukeCam] dbDelete exception:', err);
-            resolve(); // Don't block on cleanup failure
-        }
-    });
-}
-
-function dbGetPending() {
-    if (!dbAvailable) return Promise.resolve([]);
-    return new Promise((resolve, reject) => {
-        try {
-            const tx = db.transaction(STORE_NAME, 'readonly');
-            const store = tx.objectStore(STORE_NAME);
-            const idx = store.index('status');
-            const req = idx.getAll('pending');
-            req.onsuccess = () => resolve(req.result);
-            req.onerror = (e) => { console.error('[DukeCam] dbGetPending error:', e.target.error); resolve([]); };
-        } catch (err) {
-            console.error('[DukeCam] dbGetPending exception:', err);
-            resolve([]);
-        }
-    });
-}
-
 // ─── Queue Management ────────────────────────────────────────────
 
 async function enqueueFiles(files, projectId, workerId, workerName, caption, tag, buildingId, unitId, scope) {
     const total = files.length;
     console.log(`[DukeCam] enqueueFiles: ${total} files, project=${projectId}, worker=${workerId || workerName || 'none'}, tag=${tag}`);
-    const batchId = (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString());
+    let Core = null;
+    try {
+        Core = await ensureCore();
+    } catch (err) {
+        console.error('[DukeCam] sync core unavailable:', err);
+    }
+    const newId = () => (Core ? Core.uuid() : (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2)));
+    const batchId = newId();
     let readFailures = 0;
     let quotaFailures = 0;
     let enqueued = 0;
@@ -258,9 +246,11 @@ async function enqueueFiles(files, projectId, workerId, workerName, caption, tag
             continue;
         }
 
+        // The queue id doubles as the upload_id: a UUID, unique and stable.
+        const id = newId();
         const item = {
-            id: `${batchId}-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 8)}`,
-            blob: buffer, // ArrayBuffer — independent of the source <input>
+            id,
+            uploadId: id,
             fileName: file.name || `photo-${Date.now()}.jpg`,
             fileSize: buffer.byteLength,
             mimeType: file.type || 'image/jpeg',
@@ -273,22 +263,24 @@ async function enqueueFiles(files, projectId, workerId, workerName, caption, tag
             unitId: unitId || null,
             scope: scope || null,
             batchId,
-            status: 'pending',
+            status: 'queued',
+            attempts: 0,
             retries: 0,
+            nextAttemptAt: 0,
             addedAt: Date.now(),
         };
 
         try {
-            if (dbAvailable) {
-                await dbPut(item);
-                renderQueueItem(item);
+            if (dbAvailable && Core) {
+                await Core.putNewUploadItem(db, item, buffer);
+                renderQueueItem(item, file);
                 enqueued++;
                 batchTracker.recordQueued(batchId);
             } else {
-                renderQueueItem(item);
+                renderQueueItem(item, file);
                 enqueued++;
                 batchTracker.recordQueued(batchId);
-                directUpload(item);
+                directUpload(Object.assign({}, item, { blob: buffer }));
             }
         } catch (err) {
             const name = (err && err.name) || '';
@@ -299,13 +291,13 @@ async function enqueueFiles(files, projectId, workerId, workerName, caption, tag
             } else {
                 readFailures++;
             }
+            removeQueueItem(item.id);
             batchTracker.recordFailed(batchId);
         }
 
         // Drop the JS-heap reference so the GC can reclaim this photo's
         // bytes before we read the next one.
         buffer = null;
-        item.blob = null;
 
         // Yield between every file so iOS Safari stays responsive and
         // the GC has a chance to run.
@@ -323,8 +315,8 @@ async function enqueueFiles(files, projectId, workerId, workerName, caption, tag
     }
 
     if (quotaFailures > 0) {
-        showToast(`Storage full — ${quotaFailures} photo${quotaFailures > 1 ? 's' : ''} dropped. Upload current batch first, then add more.`, 'error');
-        console.warn(`[DukeCam] ${quotaFailures} file(s) dropped by IndexedDB quota`);
+        showToast(`Storage full — ${quotaFailures} photo${quotaFailures > 1 ? 's' : ''} not saved. Upload current batch first, then add more.`, 'error');
+        console.warn(`[DukeCam] ${quotaFailures} file(s) rejected by IndexedDB quota`);
     }
     if (readFailures > 0) {
         const msg = readFailures === total
@@ -354,169 +346,268 @@ async function registerPhotoSync() {
     }
 }
 
-async function processQueue() {
+/**
+ * Kick the queue. Safe to call any time, from anywhere: only one tab runs the
+ * queue (Web Lock); in this tab, a running loop is simply woken up.
+ */
+function processQueue() {
     if (!dbAvailable) return;
-    if (isProcessing) {
-        console.log(`[DukeCam] processQueue: already processing`);
-        return;
-    }
-    isProcessing = true;
-    console.log(`[DukeCam] processQueue: starting`);
+    kickPending = true;
+    if (loopKick) loopKick();
+    if (lockRequested) return;
+    lockRequested = true;
+    ensureCore()
+        .then((Core) => Core.withLock(UPLOAD_LOCK, {}, () => runQueueLoop(Core)))
+        .catch((err) => console.error('[DukeCam] processQueue error:', err))
+        .finally(() => {
+            lockRequested = false;
+            if (kickPending) setTimeout(processQueue, 0);
+        });
+}
 
+async function runQueueLoop(Core) {
+    if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
     try {
-        while (true) {
-            if (activeUploads >= MAX_CONCURRENT) {
-                console.log(`[DukeCam] processQueue: at max concurrent (${activeUploads}/${MAX_CONCURRENT})`);
-                break;
+        const reset = await Core.resetStaleUploads(db, Date.now(), inFlight);
+        if (reset) console.log(`[DukeCam] Reset ${reset} stale upload(s) to queued`);
+
+        for (;;) {
+            kickPending = false;
+            const now = Date.now();
+            const online = navigator.onLine !== false;
+            let items = [];
+
+            if (online && now >= queuePausedUntil) {
+                items = await Core.listUploadItems(db);
+                while (inFlight.size < MAX_CONCURRENT) {
+                    const next = Core.pickNextUploadItem(items, Date.now(), inFlight);
+                    if (!next) break;
+                    items = items.filter((it) => it.id !== next.id);
+                    const item = await Core.claimUploadItem(db, next.id, Date.now());
+                    if (!item) continue; // someone else got it, or it changed
+                    inFlight.add(item.id);
+                    uploadItem(Core, item).catch((err) => {
+                        console.error(`[DukeCam] uploadItem crashed for ${item.id}:`, err);
+                    }).finally(() => {
+                        inFlight.delete(item.id);
+                        if (loopKick) loopKick();
+                    });
+                }
             }
 
-            const pending = await dbGetPending();
-            console.log(`[DukeCam] processQueue: ${pending.length} pending`);
-            if (pending.length === 0) break;
+            if (inFlight.size === 0) {
+                // Nothing running here. Leave the lock and wake up when the next item is due.
+                if (kickPending) continue;
+                const pending = await Core.listUploadItems(db);
+                let at = 0;
+                if (pending.length && online) {
+                    at = Math.max(Core.nextDueAt(pending, Date.now()), queuePausedUntil);
+                }
+                // 'uploading' rows owned by a closed/crashed tab: look again once they go stale.
+                for (const it of await Core.listUploadItems(db, ['uploading'])) {
+                    const last = it.lastProgressAt || it.startedAt || it.addedAt || 0;
+                    const staleAt = last + Core.STALE_UPLOADING_MS + 1000;
+                    if (!at || staleAt < at) at = staleAt;
+                }
+                if (at) scheduleWake(Math.max(1000, at - Date.now()));
+                return;
+            }
 
-            pending.sort((a, b) => a.addedAt - b.addedAt);
-            const item = pending[0];
-
-            item.status = 'uploading';
-            await dbPut(item);
-            updateQueueItem(item.id, 'uploading', 'Uploading...');
-
-            activeUploads++;
-            uploadItem(item).finally(() => {
-                activeUploads--;
-                processQueue();
+            // Wait for an upload to finish or for new work.
+            await new Promise((resolve) => {
+                loopKick = resolve;
+                if (kickPending) resolve();
             });
+            loopKick = null;
         }
-    } catch (err) {
-        console.error('[DukeCam] processQueue error:', err);
+    } finally {
+        loopKick = null;
     }
+}
 
-    isProcessing = false;
+function scheduleWake(ms) {
+    if (wakeTimer) clearTimeout(wakeTimer);
+    const delay = Math.min(Math.max(ms, 500), 5 * 60 * 1000 + 1000);
+    wakeTimer = setTimeout(() => { wakeTimer = null; processQueue(); }, delay);
 }
 
 // ─── Upload (queued) ─────────────────────────────────────────────
 
-async function uploadItem(item) {
-    console.log(`[DukeCam] uploadItem: ${item.id} (${item.fileName}, ${item.blob.byteLength} bytes)`);
-    try {
-        const result = await doUpload(item);
+async function uploadItem(Core, item) {
+    renderQueueItem(item);
+    updateQueueItem(item.id, 'uploading', 'Uploading...');
 
-        console.log(`[DukeCam] Upload success: ${item.fileName} → id=${result.id}`);
-        await dbDelete(item.id);
+    const blob = await Core.loadUploadBlob(db, item);
+    if (!blob || Core.byteLengthOf(blob) === 0) {
+        Core.applyUploadOutcome(item, { kind: 'permanent', message: 'Photo data is missing on this device' });
+        await Core.storeUploadResult(db, item, 'failed');
+        showFailed(item);
+        return;
+    }
+    console.log(`[DukeCam] uploadItem: ${item.id} (${item.fileName}, ${Core.byteLengthOf(blob)} bytes, attempt ${(item.attempts || 0) + 1})`);
+
+    let lastPersist = Date.now();
+    const outcome = await xhrUpload(Core, item, blob, (pct) => {
+        updateQueueProgress(item.id, pct);
+        const now = Date.now();
+        if (now - lastPersist > PROGRESS_PERSIST_MS) {
+            lastPersist = now;
+            Core.idbUpdate(db, STORE_NAME, item.id, (rec) => {
+                if (rec.status !== 'uploading') return false;
+                rec.lastProgressAt = now;
+            }).catch(() => {});
+        }
+    });
+
+    const result = Core.applyUploadOutcome(item, outcome);
+    try {
+        await Core.storeUploadResult(db, item, result);
+    } catch (err) {
+        console.error('[DukeCam] Could not save upload result:', err);
+    }
+
+    if (result === 'done') {
+        queueFailStreak = 0;
+        console.log(`[DukeCam] Upload success: ${item.fileName} → id=${outcome.data && outcome.data.id}${outcome.data && outcome.data.duplicate ? ' (duplicate)' : ''}`);
         updateQueueItem(item.id, 'done', '✓ Uploaded');
         batchTracker.recordUploaded(item.batchId);
         fadeOutQueueItem(item.id);
-
-    } catch (err) {
-        console.error(`[DukeCam] Upload failed: ${item.fileName}`, err);
-        item.retries++;
-        if (item.retries >= MAX_RETRIES) {
-            item.status = 'failed';
-            await dbPut(item);
-            updateQueueItem(item.id, 'error', `Failed after ${MAX_RETRIES} attempts`);
-            batchTracker.recordFailed(item.batchId);
-            showToast(`Upload failed: ${item.fileName} — tap Retry`, 'error');
-        } else {
-            item.status = 'pending';
-            await dbPut(item);
-            const delay = RETRY_BASE_MS * Math.pow(2, Math.min(item.retries - 1, 5));
-            updateQueueItem(item.id, 'retrying', `Retry ${item.retries}/${MAX_RETRIES} in ${Math.round(delay / 1000)}s...`);
-            await sleep(delay);
-        }
+        return;
     }
+
+    if (result === 'failed') {
+        console.error(`[DukeCam] Upload failed: ${item.fileName}: ${item.errorMessage}`);
+        showFailed(item);
+        batchTracker.recordFailed(item.batchId);
+        showToast(`Upload failed: ${item.fileName} — ${item.errorMessage}`, 'error');
+        return;
+    }
+
+    // Retryable. Network trouble / server busy pauses the whole queue so the
+    // other items don't burn their attempts against the same outage.
+    console.warn(`[DukeCam] Upload retry: ${item.fileName}: ${outcome.message}`);
+    if (outcome.network || outcome.status === 429 || outcome.status === 503) {
+        queueFailStreak++;
+        queuePausedUntil = Math.max(queuePausedUntil, Date.now() + Core.backoffDelay(queueFailStreak, outcome.retryAfterMs));
+    }
+    const secs = Math.max(1, Math.round((item.nextAttemptAt - Date.now()) / 1000));
+    updateQueueItem(item.id, 'retrying', `${outcome.message} — retry ${item.attempts}/${Core.MAX_UPLOAD_ATTEMPTS} in ${formatDelay(secs)}`);
+}
+
+function formatDelay(secs) {
+    return secs >= 90 ? `${Math.round(secs / 60)} min` : `${secs}s`;
+}
+
+function showFailed(item) {
+    renderQueueItem(item);
+    updateQueueItem(item.id, 'error', item.errorMessage || 'Upload failed');
 }
 
 // ─── Upload (direct fallback, no IndexedDB) ──────────────────────
 
 async function directUpload(item) {
+    let Core;
+    try {
+        Core = await ensureCore();
+    } catch {
+        updateQueueItem(item.id, 'error', 'Upload engine failed to load — reload the page');
+        return;
+    }
     console.log(`[DukeCam] directUpload: ${item.fileName}`);
-    updateQueueItem(item.id, 'uploading', 'Uploading...');
-
-    let retries = 0;
-    while (retries < MAX_RETRIES) {
-        try {
-            const result = await doUpload(item);
-            console.log(`[DukeCam] Direct upload success: ${item.fileName} → id=${result.id}`);
+    item.uploadId = Core.ensureUploadId(item);
+    for (;;) {
+        updateQueueItem(item.id, 'uploading', 'Uploading...');
+        const outcome = await xhrUpload(Core, item, item.blob, (pct) => updateQueueProgress(item.id, pct));
+        const result = Core.applyUploadOutcome(item, outcome);
+        if (result === 'done') {
             updateQueueItem(item.id, 'done', '✓ Uploaded');
             batchTracker.recordUploaded(item.batchId);
             fadeOutQueueItem(item.id);
+            item.blob = null;
             return;
-        } catch (err) {
-            retries++;
-            console.error(`[DukeCam] Direct upload attempt ${retries} failed:`, err);
-            if (retries >= MAX_RETRIES) {
-                updateQueueItem(item.id, 'error', `Failed after ${MAX_RETRIES} attempts`);
-                batchTracker.recordFailed(item.batchId);
-                showToast(`Upload failed: ${item.fileName}`, 'error');
-            } else {
-                const delay = RETRY_BASE_MS * Math.pow(2, Math.min(retries - 1, 5));
-                updateQueueItem(item.id, 'retrying', `Retry ${retries}/${MAX_RETRIES}...`);
-                await sleep(delay);
-            }
         }
+        if (result === 'failed') {
+            // No IndexedDB: the photo only lives in this tab. Keep it for a manual retry.
+            updateQueueItem(item.id, 'error', item.errorMessage);
+            batchTracker.recordFailed(item.batchId);
+            showToast(`Upload failed: ${item.fileName} — ${item.errorMessage}`, 'error');
+            directItems.set(item.id, item);
+            return;
+        }
+        const wait = Math.max(0, item.nextAttemptAt - Date.now());
+        updateQueueItem(item.id, 'retrying', `${outcome.message} — retry ${item.attempts}/${Core.MAX_UPLOAD_ATTEMPTS} in ${formatDelay(Math.round(wait / 1000))}`);
+        await sleep(wait);
     }
 }
+const directItems = new Map(); // failed direct-mode items (no IndexedDB)
 
-// ─── Shared upload logic (XHR) ───────────────────────────────────
+// ─── Shared upload logic (XHR, for progress events) ──────────────
 
-function doUpload(item) {
-    // item.blob may be a Blob/File (new code path) or an ArrayBuffer
-    // (legacy queue entries from before the streaming rewrite).
-    let blob;
-    if (item.blob instanceof Blob) {
-        blob = item.blob;
-    } else {
-        blob = new Blob([item.blob], { type: item.mimeType || 'image/jpeg' });
-    }
-    const formData = new FormData();
-    formData.append('file', blob, item.fileName || 'photo.jpg');
-    formData.append('project_id', item.projectId);
-    if (item.workerId) formData.append('worker_id', item.workerId);
-    if (item.workerName) formData.append('worker_name', item.workerName);
-    if (item.caption) formData.append('caption', item.caption);
-    if (item.tag) formData.append('tag', item.tag);
-    // Property / suite picked in the capture picker: the server stamps the photo so
-    // PropertyOS shows it on that building (and suite). It stays in this project.
-    if (item.buildingId) formData.append('building_id', item.buildingId);
-    if (item.unitId) formData.append('unit_id', item.unitId);
-    if (item.scope) formData.append('scope', item.scope);
-    formData.append('batch_id', item.batchId || 'direct');
-
-    return new Promise((resolve, reject) => {
+/**
+ * POST /api/upload. Resolves (never rejects) to an outcome:
+ * { kind: 'ok'|'retry'|'permanent', status, data, message, retryAfterMs, network }
+ */
+function xhrUpload(Core, item, blob, onProgress) {
+    return new Promise((resolve) => {
         const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/upload');
-        xhr.timeout = 120000;
-
-        xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-                const pct = Math.round((e.loaded / e.total) * 100);
-                updateQueueProgress(item.id, pct);
-            }
+        let settled = false;
+        let watchdog = null;
+        const finish = (o) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(watchdog);
+            resolve(o);
+        };
+        const netFail = (message, timedOut) => ({
+            kind: 'retry', status: 0, network: true, timedOut: !!timedOut, message, retryAfterMs: 0, data: null,
+        });
+        // Stall watchdog instead of a fixed total timeout: a 12 MB photo on a
+        // weak signal can legitimately take minutes, as long as bytes move.
+        const arm = () => {
+            clearTimeout(watchdog);
+            watchdog = setTimeout(() => {
+                finish(netFail('Timed out', true));
+                try { xhr.abort(); } catch { /* already done */ }
+            }, STALL_TIMEOUT_MS);
         };
 
+        xhr.open('POST', '/api/upload');
+        xhr.upload.onprogress = (e) => {
+            arm();
+            if (e.lengthComputable && onProgress) onProgress(Math.round((e.loaded / e.total) * 100));
+        };
+        xhr.upload.onload = () => arm(); // body sent; now waiting for the server
         xhr.onload = () => {
-            console.log(`[DukeCam] XHR response: ${xhr.status} ${xhr.responseText.substring(0, 200)}`);
-            if (xhr.status >= 200 && xhr.status < 300) {
+            const status = xhr.status;
+            const text = xhr.responseText || '';
+            const o = {
+                kind: Core.classifyStatus(status), status, network: false, message: '', data: null,
+                retryAfterMs: Core.parseRetryAfter(xhr.getResponseHeader('Retry-After')),
+            };
+            if (o.kind === 'ok') {
                 try {
-                    resolve(JSON.parse(xhr.responseText));
-                } catch (e) {
-                    reject(new Error(`Bad response: ${xhr.responseText.substring(0, 100)}`));
+                    o.data = JSON.parse(text);
+                } catch {
+                    // 2xx but not our JSON (captive portal, proxy page): retry; upload_id makes it safe.
+                    o.kind = 'retry';
+                    o.message = 'Unexpected server response';
                 }
             } else {
-                reject(new Error(`HTTP ${xhr.status}: ${xhr.responseText.substring(0, 200)}`));
+                o.message = Core.errorMessageFromBody(text, status);
             }
+            console.log(`[DukeCam] XHR response: ${status} ${text.substring(0, 200)}`);
+            finish(o);
         };
+        xhr.onerror = () => finish(netFail('Network error'));
+        xhr.onabort = () => finish(netFail('Upload interrupted'));
+        xhr.ontimeout = () => finish(netFail('Timed out', true));
 
-        xhr.onerror = () => {
-            console.error('[DukeCam] XHR network error');
-            reject(new Error('Network error'));
-        };
-        xhr.ontimeout = () => {
-            console.error('[DukeCam] XHR timeout (120s)');
-            reject(new Error('Timeout'));
-        };
-
-        xhr.send(formData);
+        arm();
+        try {
+            xhr.send(Core.buildUploadForm(item, blob));
+        } catch (err) {
+            finish(netFail(err && err.message ? err.message : 'Upload could not start'));
+        }
     });
 }
 
@@ -528,36 +619,68 @@ function sleep(ms) {
 
 async function resumePendingUploads() {
     if (!dbAvailable) return;
-
+    let Core;
     try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.getAll();
+        Core = await ensureCore();
+    } catch (err) {
+        console.error('[DukeCam] resumePendingUploads: sync core unavailable', err);
+        return;
+    }
+    try {
+        const removed = await Core.cleanupUploadStore(db);
+        if (removed) console.log(`[DukeCam] Removed ${removed} finished/orphaned queue record(s)`);
 
-        req.onsuccess = async () => {
-            const items = req.result;
-            let hasPending = false;
-            for (const item of items) {
-                if (item.status === 'uploading') {
-                    item.status = 'pending';
-                    await dbPut(item);
-                }
-                if (item.status === 'pending' || item.status === 'uploading') {
-                    renderQueueItem(item);
-                    hasPending = true;
-                }
-                if (item.status === 'failed') {
-                    renderQueueItem(item);
-                    updateQueueItem(item.id, 'error', 'Failed — tap Retry');
-                }
+        const items = await Core.listUploadItems(db, ['queued', 'pending', 'uploading', 'failed']);
+        items.sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+        let hasPending = false;
+        let previews = 0;
+        for (const item of items) {
+            // Thumbnails cost a full read of the photo; cap them on big queues.
+            let previewSrc = null;
+            if (previews < 24) {
+                const bytes = await Core.loadUploadBlob(db, item);
+                if (bytes) { previewSrc = Core.toBlob(bytes, item.mimeType); previews++; }
             }
-            if (hasPending) {
-                showToast('Resuming uploads...', '');
-                processQueue();
+            renderQueueItem(item, previewSrc);
+            if (item.status === 'failed') {
+                updateQueueItem(item.id, 'error', item.errorMessage || 'Failed — tap Retry');
+            } else if (item.status === 'uploading') {
+                updateQueueItem(item.id, 'uploading', 'Uploading...');
+                hasPending = true;
+            } else {
+                const wait = Math.round(((item.nextAttemptAt || 0) - Date.now()) / 1000);
+                updateQueueItem(item.id, '', wait > 0 ? `Waiting — retry in ${formatDelay(wait)}` : 'Queued...');
+                hasPending = true;
             }
-        };
+        }
+        if (hasPending) {
+            showToast('Resuming uploads...', '');
+            processQueue();
+        }
     } catch (err) {
         console.error('[DukeCam] resumePendingUploads error:', err);
+    }
+}
+
+// Items that failed only because of repeated transient errors get another go
+// when the connection comes back. Permanently rejected ones stay failed.
+async function reviveTransientFailures() {
+    if (!dbAvailable) return;
+    try {
+        const Core = await ensureCore();
+        for (const it of await Core.listUploadItems(db, ['failed'])) {
+            if (it.permanent) continue;
+            await Core.idbUpdate(db, STORE_NAME, it.id, (rec) => {
+                if (rec.status !== 'failed' || rec.permanent) return false;
+                rec.status = 'queued';
+                rec.attempts = 0;
+                rec.nextAttemptAt = 0;
+                rec.errorMessage = null;
+            });
+            updateQueueItem(it.id, '', 'Queued...');
+        }
+    } catch (err) {
+        console.warn('[DukeCam] reviveTransientFailures:', err);
     }
 }
 
@@ -566,7 +689,9 @@ async function resumePendingUploads() {
 window.addEventListener('online', () => {
     console.log('[DukeCam] Back online');
     showToast('Back online — resuming uploads', 'success');
-    processQueue();
+    queuePausedUntil = 0;
+    queueFailStreak = 0;
+    reviveTransientFailures().then(processQueue);
 });
 
 window.addEventListener('offline', () => {
@@ -574,8 +699,13 @@ window.addEventListener('offline', () => {
     showToast('Offline — photos will upload when connected', 'error');
 });
 
-// The service worker's 'photo-upload-sync' (Chrome/Android) no longer uploads
-// anything itself — this page is the only uploader. It just wakes us up.
+// Timers can be frozen while a phone tab is in the background.
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') processQueue();
+});
+
+// The service worker's 'photo-upload-sync' wakes open pages; the Web Lock
+// makes sure only one of them actually runs the queue.
 if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (event) => {
         if (event.data && event.data.type === 'dukecam-process-queue') {
@@ -618,7 +748,35 @@ document.addEventListener('visibilitychange', () => {
 
 // ─── UI Helpers ──────────────────────────────────────────────────
 
-function renderQueueItem(item) {
+function ensureQueueStyles() {
+    if (document.getElementById('dukecam-queue-style')) return;
+    const style = document.createElement('style');
+    style.id = 'dukecam-queue-style';
+    style.textContent = `
+        .queue-item { display:flex; align-items:center; gap:10px; padding:8px; border:1px solid #e5e7eb; border-radius:10px; background:#fff; }
+        .queue-item img { width:48px; height:48px; object-fit:cover; border-radius:6px; background:#e5e7eb; flex-shrink:0; }
+        .queue-item .info { flex:1; min-width:0; }
+        .queue-item .name { font-size:13px; font-weight:600; color:#023645; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .queue-item .status { font-size:12px; color:#6b7280; overflow-wrap:anywhere; }
+        .queue-item .progress-bar { height:4px; background:#e5e7eb; border-radius:2px; margin-top:4px; overflow:hidden; }
+        .queue-item .fill { height:100%; background:#006778; transition:width .3s; }
+        .queue-item .actions { display:flex; gap:6px; flex-shrink:0; }
+        .queue-item .actions button { display:none; padding:6px 10px; border-radius:8px; font-size:12px; font-weight:600; }
+        .queue-item .retry-btn { background:#006778; color:#fff; }
+        .queue-item .discard-btn { background:#f3f4f6; color:#4b5563; }
+        .queue-item.error { border-color:#fca5a5; background:#fef2f2; }
+        .queue-item.error .status { color:#b91c1c; }
+        .queue-item.error .progress-bar { display:none; }
+        .queue-item.done .status { color:#15803d; }
+    `;
+    document.head.appendChild(style);
+}
+
+/**
+ * Render a queue row (idempotent). `preview` is an optional File/Blob for the
+ * thumbnail; the row works without one.
+ */
+function renderQueueItem(item, preview) {
     const container = document.getElementById('upload-queue');
     if (!container) return;
 
@@ -627,32 +785,41 @@ function renderQueueItem(item) {
 
     // Don't duplicate
     if (document.getElementById(`queue-${item.id}`)) return;
+    ensureQueueStyles();
 
     const div = document.createElement('div');
     div.id = `queue-${item.id}`;
     div.className = 'queue-item';
     div.innerHTML = `
-        <img src="" alt="" />
+        <img alt="" />
         <div class="info">
-            <div class="name">${escapeHtml(item.fileName || 'Photo')}</div>
+            <div class="name"></div>
             <div class="status">Queued...</div>
             <div class="progress-bar"><div class="fill" style="width: 0%"></div></div>
         </div>
-        <button class="retry-btn" onclick="retryItem('${item.id}')">Retry</button>
+        <div class="actions">
+            <button type="button" class="retry-btn">Retry</button>
+            <button type="button" class="discard-btn">Discard</button>
+        </div>
     `;
+    div.querySelector('.name').textContent = item.fileName || 'Photo';
+    div.querySelector('.retry-btn').addEventListener('click', () => retryItem(item.id));
+    div.querySelector('.discard-btn').addEventListener('click', () => discardItem(item.id));
 
-    // Create thumbnail preview from blob (Blob/File or legacy ArrayBuffer)
-    try {
-        const previewBlob = (item.blob instanceof Blob)
-            ? item.blob
-            : new Blob([item.blob], { type: item.mimeType || 'image/jpeg' });
-        const url = URL.createObjectURL(previewBlob);
-        div.querySelector('img').src = url;
-    } catch (e) {
-        console.warn('[DukeCam] Could not create preview:', e);
+    if (preview) {
+        try {
+            const url = URL.createObjectURL(preview);
+            previewUrls.set(item.id, url);
+            div.querySelector('img').src = url;
+        } catch (e) {
+            console.warn('[DukeCam] Could not create preview:', e);
+        }
     }
 
-    container.prepend(div);
+    // Keep the batch banner on top.
+    const banner = document.getElementById('batch-progress-banner');
+    if (banner && banner.parentElement === container) banner.after(div);
+    else container.prepend(div);
 }
 
 function updateQueueItem(id, status, text) {
@@ -663,9 +830,10 @@ function updateQueueItem(id, status, text) {
     const statusEl = el.querySelector('.status');
     if (statusEl) statusEl.textContent = text;
 
-    // Show/hide retry button
-    const retryBtn = el.querySelector('.retry-btn');
-    if (retryBtn) retryBtn.style.display = (status === 'error') ? 'inline-block' : 'none';
+    // Retry / Discard only for failed items
+    el.querySelectorAll('.actions button').forEach((b) => {
+        b.style.display = (status === 'error') ? 'inline-block' : 'none';
+    });
 }
 
 function updateQueueProgress(id, pct) {
@@ -679,6 +847,16 @@ function updateQueueProgress(id, pct) {
     if (statusEl) statusEl.textContent = `Uploading ${pct}%`;
 }
 
+function removeQueueItem(id) {
+    const el = document.getElementById(`queue-${id}`);
+    if (el) el.remove();
+    const url = previewUrls.get(id);
+    if (url) {
+        URL.revokeObjectURL(url);
+        previewUrls.delete(id);
+    }
+}
+
 function fadeOutQueueItem(id) {
     setTimeout(() => {
         const el = document.getElementById(`queue-${id}`);
@@ -687,34 +865,66 @@ function fadeOutQueueItem(id) {
             el.style.opacity = '0';
             el.style.maxHeight = '0';
             el.style.overflow = 'hidden';
-            setTimeout(() => el.remove(), 600);
+            setTimeout(() => removeQueueItem(id), 600);
         }
     }, 3000);
 }
 
 async function retryItem(id) {
+    const direct = directItems.get(id);
+    if (direct) {
+        directItems.delete(id);
+        direct.attempts = 0;
+        direct.permanent = false;
+        directUpload(direct);
+        return;
+    }
     if (!dbAvailable) return;
     try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.get(id);
-        req.onsuccess = async () => {
-            const item = req.result;
-            if (item) {
-                item.status = 'pending';
-                item.retries = 0;
-                await dbPut(item);
-                updateQueueItem(id, '', 'Retrying...');
-                processQueue();
-            }
-        };
+        const Core = await ensureCore();
+        const rec = await Core.idbUpdate(db, STORE_NAME, id, (r) => {
+            r.status = 'queued';
+            r.attempts = 0;
+            r.retries = 0;
+            r.nextAttemptAt = 0;
+            r.permanent = false;
+            r.errorMessage = null;
+        });
+        if (rec) {
+            updateQueueItem(id, '', 'Retrying...');
+            queuePausedUntil = 0;
+            processQueue();
+        } else {
+            removeQueueItem(id);
+        }
     } catch (err) {
         console.error('[DukeCam] retryItem error:', err);
     }
 }
 
+async function discardItem(id) {
+    if (!confirm('Discard this photo? It has not been uploaded and will be removed from this device.')) return;
+    directItems.delete(id);
+    if (dbAvailable) {
+        try {
+            const Core = await ensureCore();
+            await Core.deleteUploadItem(db, id);
+        } catch (err) {
+            console.error('[DukeCam] discardItem error:', err);
+            showToast('Could not discard: ' + err.message, 'error');
+            return;
+        }
+    }
+    removeQueueItem(id);
+}
+
 function showToast(message, type) {
     console.log(`[DukeCam] Toast: ${message} (${type})`);
+    // Prefer the styled global toast from base.html.
+    if (typeof window.dukecamToast === 'function') {
+        window.dukecamToast(message, type);
+        return;
+    }
     let container = document.getElementById('toast-container');
     if (!container) {
         container = document.createElement('div');
@@ -737,15 +947,9 @@ function showToast(message, type) {
     }, 3500);
 }
 
-function escapeHtml(str) {
-    const div = document.createElement('div');
-    div.textContent = str || '';
-    return div.innerHTML;
-}
-
 // ─── Initialize ──────────────────────────────────────────────────
 
-console.log('[DukeCam] Upload engine v2 loading');
+console.log('[DukeCam] Upload engine v3 loading');
 openDB().then(() => {
     console.log(`[DukeCam] DB ready (available=${dbAvailable})`);
     resumePendingUploads();

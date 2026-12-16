@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"log"
 	"net/http"
 	"regexp"
@@ -36,7 +37,7 @@ func (a *App) ingestAuth(next echo.HandlerFunc) echo.HandlerFunc {
 			return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "ingest not configured"})
 		}
 		got := strings.TrimPrefix(c.Request().Header.Get("Authorization"), "Bearer ")
-		if got == "" || got != expected {
+		if got == "" || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		}
 		return next(c)
@@ -114,19 +115,20 @@ func (a *App) PropertyOSIngestPhoto(c echo.Context) error {
 		}
 	}
 
-	photo, status, errMsg := a.storeUploadedPhoto(c, project, file, photoMeta{
+	photo, _, uerr := a.storeUploadedPhoto(c, project, file, photoMeta{
 		WorkerID:   workerID,
-		WorkerName: workerName,
-		Caption:    c.FormValue("caption"),
+		WorkerName: truncate(workerName, 200),
+		Caption:    truncate(c.FormValue("caption"), maxCaptionLen),
 		Tag:        c.FormValue("tag"),
+		UploadID:   cleanUploadID(c.FormValue("upload_id")),
 		BuildingID: &buildingID,
 		UnitID:     unitID,
 		TenantID:   tenantID,
 		TenantName: optionalStrForm(c, "tenant_name"),
 		Scope:      &scope,
 	})
-	if status != 0 {
-		return c.JSON(status, map[string]string{"error": errMsg})
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
 
 	return c.JSON(http.StatusOK, map[string]interface{}{

@@ -2,12 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // makeJPEG builds an in-memory JPEG of the given size.
@@ -26,38 +28,19 @@ func makeJPEG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
-// ProcessUpload must report correct dimensions without decoding pixels, and must
+// inspectImage must report correct dimensions from the header alone, and must
 // not ask for a transcode on ordinary JPEG.
-func TestProcessUploadReadsHeaderOnly(t *testing.T) {
+func TestInspectImageReadsHeaderOnly(t *testing.T) {
 	data := makeJPEG(t, 640, 480)
-
-	p, err := ProcessUpload(data)
-	if err != nil {
-		t.Fatalf("ProcessUpload: %v", err)
+	info, uerr := inspectImage(data, 50<<20)
+	if uerr != nil {
+		t.Fatalf("inspectImage: %v", uerr)
 	}
-	if !p.Processed {
-		t.Fatal("expected Processed=true for a valid JPEG")
-	}
-	if p.NeedsTranscode {
+	if info.NeedsTranscode {
 		t.Error("JPEG should not need transcoding")
 	}
-	if p.Width != 640 || p.Height != 480 {
-		t.Errorf("dimensions = %dx%d, want 640x480", p.Width, p.Height)
-	}
-	// The whole point of the header probe: no decoded image is retained.
-	if p.Image != nil {
-		t.Error("Image should be nil when no transcode is required")
-	}
-}
-
-// A non-image upload must degrade to raw storage rather than erroring.
-func TestProcessUploadRejectsGarbage(t *testing.T) {
-	p, err := ProcessUpload([]byte("this is not an image"))
-	if err != nil {
-		t.Fatalf("ProcessUpload should not error on garbage: %v", err)
-	}
-	if p.Processed {
-		t.Error("expected Processed=false for non-image data")
+	if info.Width != 640 || info.Height != 480 || info.Ext != ".jpg" || info.Format != "jpeg" {
+		t.Errorf("got %dx%d ext=%s format=%s, want 640x480 .jpg jpeg", info.Width, info.Height, info.Ext, info.Format)
 	}
 }
 
@@ -77,48 +60,71 @@ func TestSaveRawPreservesBytesExactly(t *testing.T) {
 	if !bytes.Equal(got, data) {
 		t.Errorf("stored bytes differ from upload: got %d bytes, want %d", len(got), len(data))
 	}
+	// Atomic write: no temp files left behind.
+	entries, _ := os.ReadDir(filepath.Dir(path))
+	if len(entries) != 1 {
+		t.Errorf("expected only the stored file in the directory, found %d entries", len(entries))
+	}
 }
 
-// The async path must still produce a correctly-bounded thumbnail.
-func TestMakeThumbFromBytes(t *testing.T) {
-	data := makeJPEG(t, 1200, 600)
-	path := filepath.Join(t.TempDir(), "thumbs", "t.jpg")
-
-	if err := MakeThumbFromBytes(data, path, 80); err != nil {
-		t.Fatalf("MakeThumbFromBytes: %v", err)
-	}
+func thumbDims(t *testing.T, path string) (int, int) {
+	t.Helper()
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatalf("open thumb: %v", err)
 	}
 	defer f.Close()
-
 	cfg, _, err := image.DecodeConfig(f)
 	if err != nil {
 		t.Fatalf("decode thumb: %v", err)
 	}
-	if cfg.Width > 400 || cfg.Height > 400 {
-		t.Errorf("thumb %dx%d exceeds the 400x400 bound", cfg.Width, cfg.Height)
+	return cfg.Width, cfg.Height
+}
+
+// The thumbnail is bounded to 400x400 with aspect preserved, and a stored
+// rotation is applied to it without touching the original.
+func TestRenderThumbFileWithRotation(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "orig.jpg")
+	data := makeJPEG(t, 1200, 600)
+	if err := SaveRaw(data, src); err != nil {
+		t.Fatal(err)
 	}
-	// 1200x600 fit into 400x400 preserves aspect ratio => 400x200.
-	if cfg.Width != 400 || cfg.Height != 200 {
-		t.Errorf("thumb = %dx%d, want 400x200 (aspect preserved)", cfg.Width, cfg.Height)
+	dst := filepath.Join(dir, "thumbs", "t.jpg")
+	if err := renderThumbFile(context.Background(), src, dst, 0); err != nil {
+		t.Fatalf("renderThumbFile: %v", err)
+	}
+	if w, h := thumbDims(t, dst); w != 400 || h != 200 {
+		t.Errorf("thumb = %dx%d, want 400x200", w, h)
+	}
+	if err := renderThumbFile(context.Background(), src, dst, 90); err != nil {
+		t.Fatalf("renderThumbFile rotated: %v", err)
+	}
+	if w, h := thumbDims(t, dst); w != 200 || h != 400 {
+		t.Errorf("rotated thumb = %dx%d, want 200x400", w, h)
+	}
+	got, _ := os.ReadFile(src)
+	if !bytes.Equal(got, data) {
+		t.Error("the original must never be modified by rotation")
 	}
 }
 
-// Enqueue must actually render, and must not drop work when the queue overflows.
-func TestThumbQueueRendersAndFallsBackInline(t *testing.T) {
+// Enqueue renders from files on disk; Shutdown waits for queued work.
+func TestThumbQueueRendersFromDisk(t *testing.T) {
 	dir := t.TempDir()
-	data := makeJPEG(t, 800, 800)
-
-	q := NewThumbQueue(2, 4)
+	src := filepath.Join(dir, "orig.jpg")
+	if err := SaveRaw(makeJPEG(t, 800, 800), src); err != nil {
+		t.Fatal(err)
+	}
+	q := NewThumbQueue(2, 64)
 	paths := make([]string, 12)
 	for i := range paths {
-		paths[i] = filepath.Join(dir, string(rune('a'+i))+".jpg")
-		q.Enqueue(data, paths[i], 80)
+		paths[i] = filepath.Join(dir, "t", string(rune('a'+i))+".jpg")
+		if !q.Enqueue(src, paths[i], 0) {
+			t.Fatalf("enqueue %d refused", i)
+		}
 	}
-	q.Shutdown() // drains outstanding work
-
+	q.Shutdown(context.Background())
 	for _, p := range paths {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("thumbnail missing for %s: %v", filepath.Base(p), err)
@@ -126,11 +132,27 @@ func TestThumbQueueRendersAndFallsBackInline(t *testing.T) {
 	}
 }
 
-// An empty thumb path is a no-op, not a panic or a stray file.
-func TestThumbQueueIgnoresEmptyPath(t *testing.T) {
+// Empty paths are refused; a full queue refuses instead of blocking.
+func TestThumbQueueRefusesEmptyAndFull(t *testing.T) {
 	q := NewThumbQueue(1, 1)
-	q.Enqueue(makeJPEG(t, 64, 64), "", 80)
-	q.Shutdown()
+	defer q.Shutdown(context.Background())
+	if q.Enqueue("", "x.jpg", 0) || q.Enqueue("x.jpg", "", 0) {
+		t.Error("empty paths must be refused")
+	}
+	// The source doesn't exist, so the worker finishes each job immediately; the
+	// point is that Enqueue never blocks no matter how many are offered.
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 500; i++ {
+			q.Enqueue("/nonexistent/src.jpg", filepath.Join(t.TempDir(), string(rune('a'+i%26))+".jpg"), 0)
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Enqueue blocked")
+	}
 }
 
 // LooksLikeImage must accept real image signatures (incl. HEIC) and reject the

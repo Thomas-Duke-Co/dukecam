@@ -174,6 +174,7 @@ func renderPrintHTML(checklist *InspectionChecklist, photosByItem *PhotosByItemR
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" href="/static/img/tduke-favicon.jpg">
 <title>Inspection Report — %s</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
@@ -250,7 +251,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-siz
 		stats.Total, stats.Passed, stats.Failed, stats.NeedsAttention, stats.ProgressPct,
 		catSB.String(),
 		createdAt,
-		host, insp.ID,
+		escapeHTML(host), insp.ID,
 	)
 }
 

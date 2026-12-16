@@ -2,27 +2,17 @@ import Foundation
 
 /// Static configuration for the DukeCam field-capture app.
 ///
-/// The backend is the Go/Echo DukeCam server (rackyboi-remote:/opt/apps/dukecam,
-/// 192.168.100.243:4010), fronted publicly by the thomasduke.io Cloudflare tunnel
-/// at dukecam.thomasduke.io.
+/// The backend is the Go/Echo DukeCam server in this repository. The default
+/// base URL is the Thomas Duke production server; if you fork the app, change
+/// `baseURL` here (or use Settings → Advanced at runtime, e.g.
+/// http://192.168.1.10:4010 for a server on your LAN).
 ///
-/// Auth posture (2026-07): the CF Access app on dukecam.thomasduke.io is a
-/// "Public bypass" policy — the domain and its /api/* are reachable with **no
-/// token**, so the app needs zero setup (a fresh install captures right away).
-/// The cfAccess* fields below are retained for a future re-gate: if a service-token
-/// or per-user Access policy is re-applied, wire Auth (service token) or an
-/// ASWebAuthenticationSession identity flow (mirror the PropertyOS app). Until
-/// then they are unused.
+/// Uploads, inspections and the capture lists are public endpoints, so the app
+/// needs no sign-in. Staff-only actions (deleting photos, work orders) are not
+/// used by the app.
 enum AppConfig {
-    /// Base URL. Public today (see posture note above). For on-LAN dev, override in
-    /// Settings → Advanced with http://192.168.100.243:4010.
+    /// Default server.
     static let baseURL = "https://dukecam.thomasduke.io"
-
-    /// CF Access Zero Trust team, shared with PropertyOS. Unused while the domain
-    /// is a public bypass; kept for a future re-gate.
-    static let cfAccessTeamDomain = "trevoratlas.cloudflareaccess.com"
-    static let callbackURLScheme = "dukecam"
-    static let callbackPath = "auth/callback"
 
     /// Photo-tag categories, matching the web capture UI.
     static let photoTags = ["progress", "before", "after", "issue"]
