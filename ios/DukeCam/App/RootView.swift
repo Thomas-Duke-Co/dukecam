@@ -14,17 +14,24 @@ struct RootView: View {
 
             SettingsView()
                 .tabItem { Label("Settings", systemImage: "gearshape.fill") }
+                .badge(appState.failedUploads.count)
+        }
+        .alert("DukeCam", isPresented: Binding(
+            get: { appState.alertMessage != nil },
+            set: { if !$0 { appState.alertMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) { appState.alertMessage = nil }
+        } message: {
+            Text(appState.alertMessage ?? "")
         }
     }
 }
 
-/// Minimal settings: worker identity + pending-upload status.
+/// Settings: worker identity, upload status (pending + failed list), and the
+/// base-URL override for self-hosted or LAN servers.
 ///
-/// There is intentionally *no* connection setup here. The backend
-/// (dukecam.thomasduke.io) is reachable without a token, so a fresh install
-/// captures right away — the only field a field worker ever needs is their name
-/// (for photo attribution). The base-URL override lives under "Advanced" purely
-/// for on-LAN dev testing and is never needed by testers.
+/// There is intentionally no connection setup here: the default server is
+/// reachable without a token, so a fresh install captures right away.
 struct SettingsView: View {
     @EnvironmentObject private var appState: AppState
     @State private var name: String = ""
@@ -54,8 +61,9 @@ struct SettingsView: View {
                         Text("\(appState.pendingUploads)")
                             .foregroundStyle(appState.pendingUploads > 0 ? Theme.teal : .secondary)
                     }
-                    Button("Retry now") { Task { await appState.uploads.resume() } }
+                    Button("Retry now") { appState.retryAll() }
                 }
+                if !appState.failedUploads.isEmpty { failedSection }
                 Section {
                     DisclosureGroup("Advanced") {
                         TextField("Server URL (blank = default)", text: $baseURL)
@@ -63,7 +71,7 @@ struct SettingsView: View {
                         Button(savedAdvanced ? "Saved ✓" : "Save") { saveAdvanced() }
                     }
                 } footer: {
-                    Text("For office-LAN dev testing only, point at http://192.168.100.243:4010. Leave blank otherwise — the default (\(AppConfig.baseURL)) needs no setup.")
+                    Text("Only for a self-hosted or LAN server, e.g. http://192.168.1.10:4010. Leave blank to use the default (\(AppConfig.baseURL)).")
                 }
                 Section("About") {
                     LabeledContent("Version", value: Bundle.main.shortVersion)
@@ -71,6 +79,31 @@ struct SettingsView: View {
             }
             .navigationTitle("Settings")
             .onAppear { load() }
+        }
+    }
+
+    private var failedSection: some View {
+        Section {
+            ForEach(appState.failedUploads) { row in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(row.caption.isEmpty ? "Photo from \(row.createdAt.formatted(date: .abbreviated, time: .shortened))" : row.caption)
+                        .font(.subheadline)
+                    Text(row.lastError ?? "Rejected by the server")
+                        .font(.caption).foregroundStyle(.red)
+                    HStack {
+                        Button("Retry") { appState.retry(row.id) }
+                            .buttonStyle(.bordered).tint(Theme.teal)
+                        Button("Discard", role: .destructive) { appState.discard(row.id) }
+                            .buttonStyle(.bordered)
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 2)
+            }
+        } header: {
+            Text("Failed uploads (\(appState.failedUploads.count))")
+        } footer: {
+            Text("The server rejected these photos. They stay on this phone until you retry or discard them.")
         }
     }
 
@@ -82,6 +115,7 @@ struct SettingsView: View {
     private func saveAdvanced() {
         UserDefaults.standard.set(baseURL.trimmingCharacters(in: .whitespaces), forKey: Auth.baseOverrideKey)
         savedAdvanced = true
+        appState.retryAll()
     }
 }
 
