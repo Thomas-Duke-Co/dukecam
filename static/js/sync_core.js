@@ -917,6 +917,7 @@
                 label: a.label,
                 description: a.notes || '',
                 category_name: a.categoryName || '',
+                client_id: a.localId, // server dedupes a replay whose response was lost
             });
             if (outcome.kind === 'ok') {
                 noteSuccess();
