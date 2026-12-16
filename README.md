@@ -18,6 +18,10 @@ Built for field crews who need to quickly capture, organize, and share job site 
 - **Lightbox with rotation** — browse photos with arrow keys or swipe on mobile. Rotate incorrectly-oriented photos with one tap.
 - **PWA installable** — add to home screen on iOS/Android for a native app feel.
 
+## iPhone app
+
+[`ios/`](ios/) is a native SwiftUI app (iOS 17+) that talks to the same server: a burst camera that stays open between shots, camera-roll import, a disk-backed upload queue, and offline-first inspections. Build it on a Mac with Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen); see [ios/README.md](ios/README.md). For your own build, change the bundle id and team in `ios/project.yml` and `ios/ExportOptions.plist`, and the server URL in `ios/DukeCam/App/AppConfig.swift`.
+
 ## Development
 
 ```bash
@@ -161,6 +165,7 @@ Tables are created automatically on first run.
 ├── render.go        # Go template renderer
 ├── Dockerfile       # Multi-stage build (~15MB final image)
 ├── docker-compose.yml
+├── ios/             # Native SwiftUI iPhone app (see ios/README.md)
 ├── static/
 │   ├── js/upload.js # IndexedDB upload engine with offline support
 │   ├── img/         # Logo, favicon

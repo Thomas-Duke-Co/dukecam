@@ -12,3 +12,5 @@ uploads/
 .DS_Store
 node_modules/
 tmp/
+# The iPhone app isn't part of the server image.
+ios/
