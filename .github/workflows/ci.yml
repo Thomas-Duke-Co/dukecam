@@ -9,16 +9,19 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: build · vet · govulncheck
+  go:
+    name: build · vet · test · staticcheck · govulncheck
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      # The latest Go release, so govulncheck judges the standard library the
+      # build will actually ship with. go.mod's toolchain line pins the minimum.
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: stable
+          check-latest: true
           cache: true
 
       - name: Download modules
@@ -30,15 +33,21 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      # Informational, not a hard gate: govulncheck runs against a live vuln DB,
-      # so newly-disclosed standard-library advisories (fixed only in the latest
-      # Go patch the runner may not yet have) would otherwise red every PR for
-      # reasons outside this repo's control. It still surfaces advisories in the
-      # logs — reachable third-party module vulns should be remediated by bumping
-      # the dependency (e.g. x/image, x/net). build + vet above are the blocking
-      # gates. (bead claudecode-q80d / claudecode-vb5c)
+      - name: go test
+        run: go test -race -count=1 ./...
+
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+      # Blocking: a public repo should not merge code that calls a known-vulnerable
+      # function. Fix by bumping the dependency (Dependabot opens those PRs).
       - name: govulncheck
-        continue-on-error: true
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the production image
+        run: docker build -t dukecam:ci .

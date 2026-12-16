@@ -386,3 +386,59 @@ func TestAcquireDecodeCapsToBudget(t *testing.T) {
 	}
 	release()
 }
+
+// ─── HEIC ────────────────────────────────────────────────────────
+
+// iPhone photos arrive as HEIC with EXIF orientation, GPS and capture time.
+// The EXIF readers don't understand HEIC containers, so this checks the HEIC
+// path keeps all three: the converted JPEG is upright, carries the GPS and
+// time, and has its orientation reset so viewers don't rotate it again.
+func TestHEICKeepsEXIFAndOrientation(t *testing.T) {
+	data, err := os.ReadFile("testdata/orient6.heic") // 300x200 stored, EXIF orientation 6, GPS 40N 75W
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, uerr := inspectImage(data, 50<<20)
+	if uerr != nil {
+		t.Fatalf("inspectImage: %v", uerr)
+	}
+	if !info.NeedsTranscode || info.Ext != ".jpg" || info.Orientation != 6 {
+		t.Fatalf("got transcode=%v ext=%s orientation=%d", info.NeedsTranscode, info.Ext, info.Orientation)
+	}
+	if info.Width != 200 || info.Height != 300 {
+		t.Errorf("displayed dims %dx%d, want 200x300", info.Width, info.Height)
+	}
+	if info.EXIF.Lat == nil || info.EXIF.Lng == nil || info.EXIF.TakenAt == nil {
+		t.Fatal("GPS / capture time missing from HEIC EXIF")
+	}
+	if *info.EXIF.Lat < 39.99 || *info.EXIF.Lat > 40.01 || *info.EXIF.Lng > -74.99 || *info.EXIF.Lng < -75.01 {
+		t.Errorf("GPS = %v,%v", *info.EXIF.Lat, *info.EXIF.Lng)
+	}
+
+	jpg, w, h, err := transcodeToJPEG(context.Background(), data, info)
+	if err != nil {
+		t.Fatalf("transcode: %v", err)
+	}
+	if w != 200 || h != 300 {
+		t.Errorf("converted %dx%d, want 200x300 (upright)", w, h)
+	}
+	img, format, err := image.Decode(bytes.NewReader(jpg))
+	if err != nil || format != "jpeg" {
+		t.Fatalf("converted file doesn't decode as JPEG: %v %s", err, format)
+	}
+	// The red block was top-left in the stored pixels; a clockwise turn puts it top-right.
+	r, g, b, _ := img.At(190, 10).RGBA()
+	if r>>8 < 200 || g>>8 > 80 || b>>8 > 80 {
+		t.Errorf("pixel (190,10) = %d,%d,%d, want red (image not rotated clockwise)", r>>8, g>>8, b>>8)
+	}
+	x := decodeEXIF(jpg)
+	if x == nil {
+		t.Fatal("converted JPEG has no EXIF")
+	}
+	if o := exifOrientationOf(x); o != 1 {
+		t.Errorf("converted JPEG orientation %d, want 1", o)
+	}
+	if e := exifData(x); e.Lat == nil || e.TakenAt == nil {
+		t.Error("converted JPEG lost GPS / capture time")
+	}
+}

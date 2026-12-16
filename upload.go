@@ -91,7 +91,7 @@ func (a *App) saveImage(ctx context.Context, data []byte, relDir string) (*store
 	w, h := info.Width, info.Height
 	if info.NeedsTranscode {
 		tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		jpg, tw, th, err := transcodeToJPEG(tctx, data, info.Pixels)
+		jpg, tw, th, err := transcodeToJPEG(tctx, data, info)
 		cancel()
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {

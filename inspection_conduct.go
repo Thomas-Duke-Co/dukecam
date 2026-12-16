@@ -462,11 +462,11 @@ func (db *DB) SubmitInspection(ctx context.Context, sub InspectionSubmission) (*
 		                         inspector_id, inspector_name, status, notes,
 		                         completed_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-		        CASE WHEN $8 = 'completed' THEN NOW() ELSE NULL END)
+		        CASE WHEN $10::boolean THEN NOW() ELSE NULL END)
 		RETURNING id, template_id, property_id, property_name, building_id, unit_id,
 		          inspector_id, inspector_name, status, notes, created_at, updated_at, completed_at
 	`, sub.TemplateID, sub.PropertyID, sub.PropertyName, sub.BuildingID, sub.UnitID,
-		sub.InspectorID, sub.InspectorName, status, sub.Notes).Scan(
+		sub.InspectorID, sub.InspectorName, status, sub.Notes, sub.Complete).Scan(
 		&insp.ID, &insp.TemplateID, &insp.PropertyID, &insp.PropertyName,
 		&insp.BuildingID, &insp.UnitID, &insp.InspectorID, &insp.InspectorName,
 		&insp.Status, &insp.Notes, &insp.CreatedAt, &insp.UpdatedAt, &insp.CompletedAt,

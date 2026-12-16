@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -10,10 +11,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
-	_ "github.com/adrium/goheif" // registers the HEIC/HEIF decoder via image.RegisterFormat
+	"github.com/adrium/goheif" // also registers the HEIC/HEIF decoder via image.RegisterFormat
 	"github.com/disintegration/imaging"
 	"github.com/rwcarlsen/goexif/exif"
 	_ "golang.org/x/image/webp" // registers the WebP decoder (thumbnails for WebP uploads)
@@ -27,12 +30,26 @@ type EXIFData struct {
 	TakenAt *time.Time
 }
 
-// ExtractEXIF reads GPS and DateTime from EXIF data.
+// ExtractEXIF reads GPS and DateTime from a JPEG/TIFF upload's EXIF.
 func ExtractEXIF(data []byte) EXIFData {
-	result := EXIFData{}
+	return exifData(decodeEXIF(data))
+}
 
-	x, err := exif.Decode(bytes.NewReader(data))
+// decodeEXIF parses the EXIF in a JPEG or TIFF (or a bare TIFF-format EXIF block).
+func decodeEXIF(src []byte) *exif.Exif {
+	if len(src) == 0 {
+		return nil
+	}
+	x, err := exif.Decode(bytes.NewReader(src))
 	if err != nil {
+		return nil
+	}
+	return x
+}
+
+func exifData(x *exif.Exif) EXIFData {
+	result := EXIFData{}
+	if x == nil {
 		return result
 	}
 	if dt, err := x.DateTime(); err == nil {
@@ -43,6 +60,46 @@ func ExtractEXIF(data []byte) EXIFData {
 		result.Lng = &lng
 	}
 	return result
+}
+
+func exifOrientationOf(x *exif.Exif) int {
+	if x == nil {
+		return 1
+	}
+	t, err := x.Get(exif.Orientation)
+	if err != nil {
+		return 1
+	}
+	v, err := t.Int(0)
+	if err != nil || v < 1 || v > 8 {
+		return 1
+	}
+	return v
+}
+
+// heicEXIF returns the TIFF-format EXIF block a HEIC/HEIF file carries (the
+// EXIF readers only understand JPEG/TIFF containers), or nil.
+func heicEXIF(data []byte) []byte {
+	b, err := goheif.ExtractExif(bytes.NewReader(data))
+	if err != nil || len(b) < 8 {
+		return nil
+	}
+	if i := bytes.Index(b[:min(len(b), 16)], []byte("Exif\x00\x00")); i >= 0 {
+		b = b[i+6:]
+	}
+	if !bytes.HasPrefix(b, []byte("II")) && !bytes.HasPrefix(b, []byte("MM")) {
+		return nil
+	}
+	return b
+}
+
+// uploadEXIF parses an upload's EXIF for its format.
+func uploadEXIF(data []byte, format string) (*exif.Exif, []byte) {
+	if format == "heic" || format == "heif" {
+		tiff := heicEXIF(data)
+		return decodeEXIF(tiff), tiff
+	}
+	return decodeEXIF(data), nil
 }
 
 // LooksLikeImage reports whether data starts with the signature of an image
@@ -72,6 +129,15 @@ func LooksLikeImage(data []byte) bool {
 		}
 	}
 	return false
+}
+
+func init() {
+	// goheif's default returns single-image HEICs as a view into libde265's C
+	// buffers, which are freed before Decode returns: a use-after-free that can
+	// crash the process or leak freed memory into the image. SafeEncoding copies
+	// the planes into Go memory. (Grid HEICs, the usual iPhone kind, were
+	// already copied, which is why this went unnoticed.)
+	goheif.SafeEncoding = true
 }
 
 // ─── What we accept ──────────────────────────────────────────────
@@ -130,6 +196,8 @@ type imageInfo struct {
 	Pixels         int64
 	NeedsTranscode bool // HEIC/HEIF → JPEG
 	EXIF           EXIFData
+	Orientation    int    // EXIF orientation (1-8)
+	rawEXIF        []byte // HEIC only: its TIFF-format EXIF block, carried into the JPEG
 }
 
 const supportedFormats = "JPEG, PNG, WebP, GIF or HEIC"
@@ -163,10 +231,12 @@ func inspectImage(data []byte, maxBytes int) (*imageInfo, *uploadError) {
 		return nil, badUpload(http.StatusRequestEntityTooLarge, "image too large: %dx%d (%.0f megapixels; max %d)",
 			cfg.Width, cfg.Height, float64(pixels)/1e6, maxImagePixels/1_000_000)
 	}
+	x, rawEXIF := uploadEXIF(data, format)
+	orientation := exifOrientationOf(x)
 	w, h := cfg.Width, cfg.Height
 	// EXIF orientations 5-8 transpose the image, so the displayed dimensions
 	// are the reverse of the stored ones.
-	if o := exifOrientation(data); o >= 5 && o <= 8 {
+	if orientation >= 5 {
 		w, h = h, w
 	}
 	return &imageInfo{
@@ -176,26 +246,10 @@ func inspectImage(data []byte, maxBytes int) (*imageInfo, *uploadError) {
 		Height:         h,
 		Pixels:         pixels,
 		NeedsTranscode: format == "heic" || format == "heif",
-		EXIF:           ExtractEXIF(data),
+		EXIF:           exifData(x),
+		Orientation:    orientation,
+		rawEXIF:        rawEXIF,
 	}, nil
-}
-
-// exifOrientation returns the EXIF orientation tag, defaulting to 1 (normal)
-// when absent or unreadable.
-func exifOrientation(data []byte) int {
-	x, err := exif.Decode(bytes.NewReader(data))
-	if err != nil {
-		return 1
-	}
-	t, err := x.Get(exif.Orientation)
-	if err != nil {
-		return 1
-	}
-	v, err := t.Int(0)
-	if err != nil {
-		return 1
-	}
-	return v
 }
 
 // ─── Decoding under a memory budget ──────────────────────────────
@@ -230,7 +284,30 @@ func acquireDecode(ctx context.Context, pixels int64) (func(), error) {
 	if err := decodeBudget.Acquire(ctx, mp); err != nil {
 		return nil, fmt.Errorf("waiting for decode budget: %w", err)
 	}
-	return func() { decodeBudget.Release(mp) }, nil
+	return func() {
+		decodeBudget.Release(mp)
+		releaseMemorySoon(pixels)
+	}, nil
+}
+
+var (
+	memReleaseMu    sync.Mutex
+	memReleaseTimer *time.Timer
+)
+
+// releaseMemorySoon hands memory back to the OS 3 s after the last very large
+// decode. Go keeps freed heap for reuse, so a few 100 MP images would otherwise
+// leave the process holding close to GOMEMLIMIT on a shared host.
+func releaseMemorySoon(pixels int64) {
+	if pixels < 32_000_000 {
+		return
+	}
+	memReleaseMu.Lock()
+	defer memReleaseMu.Unlock()
+	if memReleaseTimer != nil {
+		memReleaseTimer.Stop()
+	}
+	memReleaseTimer = time.AfterFunc(3*time.Second, debug.FreeOSMemory)
 }
 
 // decodeImageFile decodes a stored image with EXIF orientation applied, inside
@@ -309,24 +386,93 @@ func renderRotatedFile(ctx context.Context, src, dst string, rotation int) error
 	return SaveImage(rotateCW(img, rotation), dst, 92)
 }
 
-// transcodeToJPEG decodes an upload (HEIC/HEIF) inside the decode budget and
-// returns it as JPEG bytes.
-func transcodeToJPEG(ctx context.Context, data []byte, pixels int64) ([]byte, int, int, error) {
-	release, err := acquireDecode(ctx, pixels)
+// transcodeToJPEG converts a HEIC/HEIF upload to JPEG inside the decode
+// budget. The image decoder doesn't read HEIC orientation, so it is applied
+// here from the file's EXIF; the EXIF block (GPS, capture time, camera) is
+// carried into the JPEG with its orientation reset, since the pixels are now
+// upright.
+func transcodeToJPEG(ctx context.Context, data []byte, info *imageInfo) ([]byte, int, int, error) {
+	release, err := acquireDecode(ctx, info.Pixels)
 	if err != nil {
 		return nil, 0, 0, err
 	}
 	defer release()
-	img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("decode: %w", err)
 	}
+	img = applyOrientation(img, info.Orientation)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
 		return nil, 0, 0, fmt.Errorf("encode: %w", err)
 	}
 	b := img.Bounds()
-	return buf.Bytes(), b.Dx(), b.Dy(), nil
+	return withEXIF(buf.Bytes(), info.rawEXIF), b.Dx(), b.Dy(), nil
+}
+
+// applyOrientation turns stored pixels upright per an EXIF orientation value.
+func applyOrientation(img image.Image, o int) image.Image {
+	switch o {
+	case 2:
+		return imaging.FlipH(img)
+	case 3:
+		return imaging.Rotate180(img)
+	case 4:
+		return imaging.FlipV(img)
+	case 5:
+		return imaging.Transpose(img)
+	case 6:
+		return imaging.Rotate270(img)
+	case 7:
+		return imaging.Transverse(img)
+	case 8:
+		return imaging.Rotate90(img)
+	}
+	return img
+}
+
+// withEXIF inserts a TIFF-format EXIF block into a JPEG as an APP1 segment,
+// with the orientation set to 1. Returns jpg unchanged if it can't.
+func withEXIF(jpg, tiff []byte) []byte {
+	if len(tiff) < 8 || len(tiff)+8 > 0xFFFF || len(jpg) < 2 || jpg[0] != 0xFF || jpg[1] != 0xD8 {
+		return jpg
+	}
+	t := append([]byte(nil), tiff...)
+	resetEXIFOrientation(t)
+	segLen := 2 + 6 + len(t)
+	out := make([]byte, 0, len(jpg)+segLen+2)
+	out = append(out, 0xFF, 0xD8, 0xFF, 0xE1, byte(segLen>>8), byte(segLen))
+	out = append(out, "Exif\x00\x00"...)
+	out = append(out, t...)
+	return append(out, jpg[2:]...)
+}
+
+// resetEXIFOrientation sets the Orientation tag in IFD0 of a TIFF block to 1.
+func resetEXIFOrientation(t []byte) {
+	var bo binary.ByteOrder
+	switch {
+	case bytes.HasPrefix(t, []byte("II")):
+		bo = binary.LittleEndian
+	case bytes.HasPrefix(t, []byte("MM")):
+		bo = binary.BigEndian
+	default:
+		return
+	}
+	off := int(bo.Uint32(t[4:8]))
+	if off < 8 || off+2 > len(t) {
+		return
+	}
+	n := int(bo.Uint16(t[off:]))
+	for i := 0; i < n; i++ {
+		e := off + 2 + i*12
+		if e+12 > len(t) {
+			return
+		}
+		if bo.Uint16(t[e:]) == 0x0112 { // Orientation (SHORT, value inline)
+			bo.PutUint16(t[e+8:], 1)
+			return
+		}
+	}
 }
 
 // ─── Writing files ───────────────────────────────────────────────
