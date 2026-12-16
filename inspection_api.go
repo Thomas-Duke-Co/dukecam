@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"net/http"
 	"strconv"
 
@@ -175,9 +176,17 @@ func (a *App) DeleteInspectionTemplate(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest)
 	}
 
+	// Answers already recorded against this template belong to past inspections;
+	// deleting it would cascade into them. Refuse, and suggest deactivating.
+	if n, err := a.db.CountResponsesUsing(c.Request().Context(), "template", id); err != nil {
+		return c.String(http.StatusInternalServerError, "Failed to check whether the template is in use")
+	} else if n > 0 {
+		return c.String(http.StatusConflict, fmt.Sprintf("This template is used by %d recorded inspection answer(s) and can't be deleted. Deactivate it instead.", n))
+	}
 	if err := a.db.DeleteInspectionTemplate(c.Request().Context(), id); err != nil {
 		return c.String(http.StatusInternalServerError, "Failed to delete template")
 	}
+	auditLog(c, "inspection_template.delete", map[string]interface{}{"id": id})
 
 	// Return empty to remove element from DOM
 	return c.HTML(http.StatusOK, "")
@@ -244,9 +253,17 @@ func (a *App) DeleteTemplateCategory(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest)
 	}
 
+	// Answers already recorded against this category belong to past inspections;
+	// deleting it would cascade into them. Refuse, and suggest deactivating.
+	if n, err := a.db.CountResponsesUsing(c.Request().Context(), "category", id); err != nil {
+		return c.String(http.StatusInternalServerError, "Failed to check whether the category is in use")
+	} else if n > 0 {
+		return c.String(http.StatusConflict, fmt.Sprintf("This category is used by %d recorded inspection answer(s) and can't be deleted. Deactivate it instead.", n))
+	}
 	if err := a.db.DeleteInspectionCategory(c.Request().Context(), id); err != nil {
 		return c.String(http.StatusInternalServerError, "Failed to delete category")
 	}
+	auditLog(c, "inspection_category.delete", map[string]interface{}{"id": id})
 
 	return c.HTML(http.StatusOK, "")
 }
@@ -323,9 +340,17 @@ func (a *App) DeleteTemplateItem(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest)
 	}
 
+	// Answers already recorded against this item belong to past inspections;
+	// deleting it would cascade into them. Refuse, and suggest deactivating.
+	if n, err := a.db.CountResponsesUsing(c.Request().Context(), "item", id); err != nil {
+		return c.String(http.StatusInternalServerError, "Failed to check whether the item is in use")
+	} else if n > 0 {
+		return c.String(http.StatusConflict, fmt.Sprintf("This item is used by %d recorded inspection answer(s) and can't be deleted. Deactivate it instead.", n))
+	}
 	if err := a.db.DeleteInspectionItem(c.Request().Context(), id); err != nil {
 		return c.String(http.StatusInternalServerError, "Failed to delete item")
 	}
+	auditLog(c, "inspection_item.delete", map[string]interface{}{"id": id})
 
 	return c.HTML(http.StatusOK, "")
 }

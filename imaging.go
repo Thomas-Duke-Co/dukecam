@@ -2,20 +2,22 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/jpeg"
 	"image/png"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
-	_ "github.com/adrium/goheif" // registers HEIC/HEIF decoder via image.RegisterFormat
+	_ "github.com/adrium/goheif" // registers the HEIC/HEIF decoder via image.RegisterFormat
 	"github.com/disintegration/imaging"
 	"github.com/rwcarlsen/goexif/exif"
+	_ "golang.org/x/image/webp" // registers the WebP decoder (thumbnails for WebP uploads)
+	"golang.org/x/sync/semaphore"
 )
 
 // EXIFData holds extracted GPS and timestamp from image EXIF.
@@ -23,20 +25,6 @@ type EXIFData struct {
 	Lat     *float64
 	Lng     *float64
 	TakenAt *time.Time
-}
-
-// ProcessedImage holds the result of inspecting an upload.
-type ProcessedImage struct {
-	Image     image.Image // only populated when a transcode is required (HEIC/HEIF)
-	EXIF      EXIFData
-	Width     int
-	Height    int
-	Processed bool // false if the image couldn't be read at all
-
-	// NeedsTranscode is true for formats browsers can't render (HEIC/HEIF).
-	// Those must be re-encoded to JPEG before they're servable; everything
-	// else is stored byte-for-byte as uploaded.
-	NeedsTranscode bool
 }
 
 // ExtractEXIF reads GPS and DateTime from EXIF data.
@@ -47,29 +35,25 @@ func ExtractEXIF(data []byte) EXIFData {
 	if err != nil {
 		return result
 	}
-
-	// DateTime
 	if dt, err := x.DateTime(); err == nil {
 		result.TakenAt = &dt
 	}
-
-	// GPS
 	if lat, lng, err := x.LatLong(); err == nil {
 		result.Lat = &lat
 		result.Lng = &lng
 	}
-
 	return result
 }
 
 // LooksLikeImage reports whether data starts with the signature of an image
 // format a phone or camera uploads (JPEG, PNG, GIF, WebP, BMP, TIFF, or an
 // ISO-BMFF image: HEIC/HEIF/AVIF). It only reads magic bytes, so it is cheap.
+// inspectImage applies the stricter allowlist; this is the first, cheap gate.
 //
 // Guard against clients that post placeholder text as the file: from Aug to
 // Oct 2026 the service worker's background sync read a renamed queue field
-// and uploaded new Blob([undefined]) - the 9 bytes "undefined" - which
-// ProcessUpload then stored raw as a "photo" (12 junk rows).
+// and uploaded new Blob([undefined]) - the 9 bytes "undefined" - which was
+// then stored raw as a "photo" (12 junk rows).
 func LooksLikeImage(data []byte) bool {
 	if len(data) < 12 {
 		return false
@@ -90,46 +74,110 @@ func LooksLikeImage(data []byte) bool {
 	return false
 }
 
-// ProcessUpload inspects an upload without decoding its pixel data.
-//
-// This used to fully decode the image and render a thumbnail on the caller's
-// goroutine, then re-encode the full-resolution image at q=95 to store it —
-// roughly 120ms per megapixel, so ~2.4s of the client's wait for a 24 MP phone
-// photo, and a generation of quality lost on every "original". Dimensions now
-// come from the image header and thumbnails render asynchronously.
-func ProcessUpload(data []byte) (*ProcessedImage, error) {
-	// EXIF comes from the original bytes, before any transform.
-	exifData := ExtractEXIF(data)
+// ─── What we accept ──────────────────────────────────────────────
 
-	// DecodeConfig reads only the header — microseconds, not milliseconds.
+// imageFormats is the allowlist: decoder format name → stored extension.
+// HEIC/HEIF can't be shown by most browsers, so they are converted to JPEG.
+var imageFormats = map[string]string{
+	"jpeg": ".jpg",
+	"png":  ".png",
+	"gif":  ".gif",
+	"webp": ".webp",
+	"heic": ".jpg",
+	"heif": ".jpg",
+}
+
+// mediaTypes maps a stored extension to the Content-Type it is served with.
+// Files with any other extension are never served inline.
+var mediaTypes = map[string]string{
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".png":  "image/png",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+}
+
+func contentTypeForPath(path string) (string, bool) {
+	ct, ok := mediaTypes[strings.ToLower(filepath.Ext(path))]
+	return ct, ok
+}
+
+// Limits for uploads. maxImagePixels stops "pixel bombs": a small file that
+// declares enormous dimensions and would need gigabytes to decode. Real photos
+// top out around 50 MP (phones) to 100 MP (medium-format cameras).
+var (
+	maxImagePixels int64 = 100_000_000
+	maxImageSide         = 30000
+)
+
+// uploadError is a handled rejection with the HTTP status to answer with.
+type uploadError struct {
+	Status int
+	Msg    string
+}
+
+func (e *uploadError) Error() string { return e.Msg }
+
+func badUpload(status int, format string, args ...interface{}) *uploadError {
+	return &uploadError{Status: status, Msg: fmt.Sprintf(format, args...)}
+}
+
+// imageInfo describes an accepted upload. Nothing here required decoding pixels.
+type imageInfo struct {
+	Format         string // decoder name: jpeg, png, gif, webp, heic, heif
+	Ext            string // extension the stored file gets (from the format, never the client)
+	Width, Height  int    // as displayed (EXIF orientation applied)
+	Pixels         int64
+	NeedsTranscode bool // HEIC/HEIF → JPEG
+	EXIF           EXIFData
+}
+
+const supportedFormats = "JPEG, PNG, WebP, GIF or HEIC"
+
+// inspectImage is the one gate every upload path goes through. It checks the
+// bytes really are an image we accept, within the size and pixel limits, using
+// only the file header.
+func inspectImage(data []byte, maxBytes int) (*imageInfo, *uploadError) {
+	if len(data) == 0 {
+		return nil, badUpload(http.StatusBadRequest, "empty file")
+	}
+	if len(data) > maxBytes {
+		return nil, badUpload(http.StatusRequestEntityTooLarge, "file too large (max %dMB)", maxBytes/(1024*1024))
+	}
+	if !LooksLikeImage(data) {
+		return nil, badUpload(http.StatusUnsupportedMediaType, "file is not an image (%s only)", supportedFormats)
+	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		// Unreadable or an unregistered format — store raw, no thumbnail.
-		return &ProcessedImage{Processed: false}, nil
+		return nil, badUpload(http.StatusUnsupportedMediaType, "unreadable or unsupported image (%s only)", supportedFormats)
 	}
-
+	ext, ok := imageFormats[format]
+	if !ok {
+		return nil, badUpload(http.StatusUnsupportedMediaType, "%s images aren't accepted (%s only)", strings.ToUpper(format), supportedFormats)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, badUpload(http.StatusUnsupportedMediaType, "image has no dimensions")
+	}
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > maxImagePixels || cfg.Width > maxImageSide || cfg.Height > maxImageSide {
+		return nil, badUpload(http.StatusRequestEntityTooLarge, "image too large: %dx%d (%.0f megapixels; max %d)",
+			cfg.Width, cfg.Height, float64(pixels)/1e6, maxImagePixels/1_000_000)
+	}
 	w, h := cfg.Width, cfg.Height
 	// EXIF orientations 5-8 transpose the image, so the displayed dimensions
 	// are the reverse of the stored ones.
 	if o := exifOrientation(data); o >= 5 && o <= 8 {
 		w, h = h, w
 	}
-
-	p := &ProcessedImage{EXIF: exifData, Width: w, Height: h, Processed: true}
-
-	// HEIC/HEIF isn't renderable in browsers, so it still needs a real decode
-	// and a JPEG re-encode. Rare in practice — 2 of 4,361 stored files.
-	if format == "heic" || format == "heif" {
-		img, derr := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
-		if derr != nil {
-			return &ProcessedImage{Processed: false}, nil
-		}
-		p.Image = img
-		p.Width, p.Height = img.Bounds().Dx(), img.Bounds().Dy()
-		p.NeedsTranscode = true
-	}
-
-	return p, nil
+	return &imageInfo{
+		Format:         format,
+		Ext:            ext,
+		Width:          w,
+		Height:         h,
+		Pixels:         pixels,
+		NeedsTranscode: format == "heic" || format == "heif",
+		EXIF:           ExtractEXIF(data),
+	}, nil
 }
 
 // exifOrientation returns the EXIF orientation tag, defaulting to 1 (normal)
@@ -150,117 +198,209 @@ func exifOrientation(data []byte) int {
 	return v
 }
 
-// MakeThumbFromBytes decodes an upload and writes its 400x400 thumbnail.
-// This is the expensive call — run it off the request path via ThumbQueue.
-func MakeThumbFromBytes(data []byte, thumbPath string, quality int) error {
-	img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
-	if err != nil {
-		return fmt.Errorf("decode: %w", err)
+// ─── Decoding under a memory budget ──────────────────────────────
+
+// decodeBudget caps how many megapixels are being decoded at once across the
+// whole process (thumbnails, HEIC conversion, rotated copies). A decoded image
+// costs roughly 4-6 bytes per pixel, so 64 MP ≈ 400 MB.
+var (
+	decodeBudgetMP int64 = 64
+	decodeBudget         = semaphore.NewWeighted(64)
+)
+
+// setDecodeBudgetMP resizes the budget. Call once at startup, before any decode.
+func setDecodeBudgetMP(mp int64) {
+	if mp < 8 {
+		mp = 8
 	}
-	return SaveImage(imaging.Fit(img, 400, 400, imaging.Lanczos), thumbPath, quality)
+	decodeBudgetMP = mp
+	decodeBudget = semaphore.NewWeighted(mp)
 }
 
-// SaveImage writes an image to disk as JPEG or PNG based on extension.
-func SaveImage(img image.Image, path string, quality int) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return fmt.Errorf("create dir: %w", err)
+// acquireDecode reserves budget for an image of the given size and returns the
+// release func. An image bigger than the whole budget takes all of it.
+func acquireDecode(ctx context.Context, pixels int64) (func(), error) {
+	mp := (pixels + 999_999) / 1_000_000
+	if mp < 1 {
+		mp = 1
 	}
+	if mp > decodeBudgetMP {
+		mp = decodeBudgetMP
+	}
+	if err := decodeBudget.Acquire(ctx, mp); err != nil {
+		return nil, fmt.Errorf("waiting for decode budget: %w", err)
+	}
+	return func() { decodeBudget.Release(mp) }, nil
+}
 
-	f, err := os.Create(path)
+// decodeImageFile decodes a stored image with EXIF orientation applied, inside
+// the decode budget. The caller must call release once done with the image.
+func decodeImageFile(ctx context.Context, path string) (image.Image, func(), error) {
+	f, err := os.Open(path)
 	if err != nil {
-		return fmt.Errorf("create file: %w", err)
+		return nil, nil, err
 	}
 	defer f.Close()
-
-	ext := strings.ToLower(filepath.Ext(path))
-	if ext == ".png" {
-		return png.Encode(f, img)
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read header: %w", err)
 	}
-	return jpeg.Encode(f, img, &jpeg.Options{Quality: quality})
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > maxImagePixels {
+		return nil, nil, fmt.Errorf("image too large to decode (%dx%d)", cfg.Width, cfg.Height)
+	}
+	release, err := acquireDecode(ctx, pixels)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		release()
+		return nil, nil, err
+	}
+	img, err := imaging.Decode(f, imaging.AutoOrientation(true))
+	if err != nil {
+		release()
+		return nil, nil, fmt.Errorf("decode: %w", err)
+	}
+	return img, release, nil
 }
 
-// SaveRaw writes raw bytes to disk (for formats we can't process).
-func SaveRaw(data []byte, path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+// rotateCW turns an image clockwise by 0/90/180/270 degrees.
+func rotateCW(img image.Image, degrees int) image.Image {
+	switch ((degrees % 360) + 360) % 360 {
+	case 90:
+		return imaging.Rotate270(img) // imaging rotates counter-clockwise
+	case 180:
+		return imaging.Rotate180(img)
+	case 270:
+		return imaging.Rotate90(img)
+	}
+	return img
+}
+
+// thumbQualityFor picks JPEG quality by destination; PNG thumbs stay lossless.
+func thumbQualityFor(path string) int {
+	if strings.ToLower(filepath.Ext(path)) == ".png" {
+		return 0
+	}
+	return 80
+}
+
+// renderThumbFile writes the 400x400-bounded thumbnail for a stored original,
+// with EXIF orientation and any user rotation applied.
+func renderThumbFile(ctx context.Context, src, dst string, rotation int) error {
+	img, release, err := decodeImageFile(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer release()
+	thumb := imaging.Fit(rotateCW(img, rotation), 400, 400, imaging.Lanczos)
+	return SaveImage(thumb, dst, thumbQualityFor(dst))
+}
+
+// renderRotatedFile writes a full-size, rotated display copy of an original.
+// The original itself is never modified.
+func renderRotatedFile(ctx context.Context, src, dst string, rotation int) error {
+	img, release, err := decodeImageFile(ctx, src)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return SaveImage(rotateCW(img, rotation), dst, 92)
+}
+
+// transcodeToJPEG decodes an upload (HEIC/HEIF) inside the decode budget and
+// returns it as JPEG bytes.
+func transcodeToJPEG(ctx context.Context, data []byte, pixels int64) ([]byte, int, int, error) {
+	release, err := acquireDecode(ctx, pixels)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer release()
+	img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("decode: %w", err)
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 92}); err != nil {
+		return nil, 0, 0, fmt.Errorf("encode: %w", err)
+	}
+	b := img.Bounds()
+	return buf.Bytes(), b.Dx(), b.Dy(), nil
+}
+
+// ─── Writing files ───────────────────────────────────────────────
+
+// writeFileAtomic writes data to a temp file in the destination directory and
+// renames it into place, so readers never see a half-written file.
+func writeFileAtomic(path string, write func(f *os.File) error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create dir: %w", err)
 	}
-	return os.WriteFile(path, data, 0644)
-}
-
-// FindFile locates a file in a date-organized directory tree.
-// Path pattern: {base}/{slug}/{YYYY}/{MM}/{DD}/{filename}
-func FindFile(basePath, slug, filename string) (string, error) {
-	pattern := filepath.Join(basePath, slug, "*", "*", "*", filename)
-	matches, err := filepath.Glob(pattern)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
-		return "", err
+		return fmt.Errorf("create temp: %w", err)
 	}
-	if len(matches) == 0 {
-		return "", fmt.Errorf("file not found: %s/%s", slug, filename)
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
+	if err := write(tmp); err != nil {
+		return err
 	}
-	return matches[0], nil
+	if err := tmp.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
 }
 
-// RotateFile reads an image from disk, rotates it, saves it back, and regenerates the thumbnail.
-// direction: "cw" for 90° clockwise, "ccw" for 90° counter-clockwise, "180" for 180°.
-func RotateFile(photoPath, thumbPath, direction string) (int, int, error) {
-	img, err := imaging.Open(photoPath)
-	if err != nil {
-		return 0, 0, fmt.Errorf("open image: %w", err)
-	}
-
-	var rotated *image.NRGBA
-	switch direction {
-	case "cw":
-		rotated = imaging.Rotate270(img) // 270° CCW = 90° CW
-	case "ccw":
-		rotated = imaging.Rotate90(img) // 90° CCW
-	case "180":
-		rotated = imaging.Rotate180(img)
-	default:
-		return 0, 0, fmt.Errorf("invalid direction: %s", direction)
-	}
-
-	ext := strings.ToLower(filepath.Ext(photoPath))
-	quality := 85
-	if ext == ".png" {
-		quality = 0
-	}
-
-	if err := SaveImage(rotated, photoPath, quality); err != nil {
-		return 0, 0, fmt.Errorf("save rotated: %w", err)
-	}
-
-	// Regenerate thumbnail
-	if thumbPath != "" {
-		thumb := imaging.Fit(rotated, 400, 400, imaging.Lanczos)
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
+// SaveImage writes an image to disk as JPEG or PNG based on the extension.
+func SaveImage(img image.Image, path string, quality int) error {
+	return writeFileAtomic(path, func(f *os.File) error {
+		if strings.ToLower(filepath.Ext(path)) == ".png" {
+			return png.Encode(f, img)
 		}
-		if err := SaveImage(thumb, thumbPath, thumbQuality); err != nil {
-			// Non-fatal
-			fmt.Printf("regenerate thumb error: %v\n", err)
+		if quality <= 0 {
+			quality = 85
 		}
-	}
-
-	return rotated.Bounds().Dx(), rotated.Bounds().Dy(), nil
+		return jpeg.Encode(f, img, &jpeg.Options{Quality: quality})
+	})
 }
 
-// EncodeToBytes encodes an image to a byte slice (for QR generation etc).
-func EncodeToBytes(img image.Image, format string) ([]byte, error) {
-	var buf bytes.Buffer
-	var w io.Writer = &buf
+// SaveRaw writes the upload byte-for-byte.
+func SaveRaw(data []byte, path string) error {
+	return writeFileAtomic(path, func(f *os.File) error {
+		_, err := f.Write(data)
+		return err
+	})
+}
 
-	switch format {
-	case "png":
-		if err := png.Encode(w, img); err != nil {
-			return nil, err
-		}
-	default:
-		if err := jpeg.Encode(w, img, &jpeg.Options{Quality: 85}); err != nil {
-			return nil, err
-		}
+// safeJoin joins elements under base and refuses anything that would land
+// outside it (e.g. a project slug containing "..").
+func safeJoin(base string, elems ...string) (string, error) {
+	p := filepath.Join(append([]string{base}, elems...)...)
+	rel, err := filepath.Rel(base, p)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path escapes storage root")
 	}
-	return buf.Bytes(), nil
+	return p, nil
+}
+
+// rotatedPath is where the full-size display copy of a rotated photo lives:
+// next to its thumbnail, named by the rotation, so the original is untouched.
+func rotatedPath(thumbPath string, rotation int) string {
+	ext := filepath.Ext(thumbPath)
+	return fmt.Sprintf("%s.r%d%s", thumbPath, rotation, ext)
 }

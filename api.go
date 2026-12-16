@@ -2,16 +2,17 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
-	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
-	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -27,6 +28,7 @@ type photoMeta struct {
 	Caption    string
 	Tag        string
 	BatchID    string
+	UploadID   *string // per-photo idempotency key from the client
 
 	// PropertyOS linkage (claudecode-u61f)
 	BuildingID *int
@@ -36,83 +38,30 @@ type photoMeta struct {
 	Scope      *string
 }
 
-// storeUploadedPhoto is the shared save core: validate size, process the image
-// (decode/orient/thumbnail/EXIF), persist the file + thumb under the project's
-// slug, and insert the photos row. Returns (photo, 0, "") on success or
-// (nil, httpStatus, message) on a handled failure so each caller can shape its
-// own response. Extracted from UploadPhoto so the PropertyOS ingest route reuses
-// the exact same pipeline.
-func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipart.FileHeader, meta photoMeta) (*Photo, int, string) {
+// storeUploadedPhoto is the shared save core for project photos: validate the
+// image, store it under the project's slug, and insert the photos row. Returns
+// the photo and whether it was already stored under the same upload_id, or a
+// handled failure with its HTTP status. Used by /api/upload and PropertyOS ingest.
+func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipart.FileHeader, meta photoMeta) (*Photo, bool, *uploadError) {
 	ctx := c.Request().Context()
 
-	src, err := file.Open()
-	if err != nil {
-		return nil, http.StatusBadRequest, "cannot open file"
-	}
-	defer src.Close()
-
-	data, err := io.ReadAll(src)
-	if err != nil {
-		return nil, http.StatusBadRequest, "cannot read file"
-	}
-
-	maxBytes := a.config.MaxUploadMB * 1024 * 1024
-	if len(data) > maxBytes {
-		return nil, http.StatusRequestEntityTooLarge, fmt.Sprintf("file too large (max %dMB)", a.config.MaxUploadMB)
-	}
-	if len(data) == 0 {
-		return nil, http.StatusBadRequest, "empty file"
-	}
-	if !LooksLikeImage(data) {
-		log.Printf("upload rejected: not an image (%d bytes, filename=%q, project=%s)", len(data), file.Filename, project.Slug)
-		return nil, http.StatusUnsupportedMediaType, "file is not an image"
-	}
-
-	// Determine file extension
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext == "" || !isAllowedExt(ext) {
-		ext = ".jpg"
-	}
-	// HEIC/HEIF: decoded to image.Image then saved as JPEG — remap extension so
-	// the stored file is served as a renderable JPEG.
-	if ext == ".heic" || ext == ".heif" {
-		ext = ".jpg"
-	}
-
-	processed, err := ProcessUpload(data)
-	if err != nil {
-		return nil, http.StatusBadRequest, "invalid image"
-	}
-
-	uniqueName := uuid.New().String()[:32] + ext
-	dateDir := time.Now().Format("2006/01/02")
-	photoPath := filepath.Join(a.config.StoragePath, project.Slug, dateDir, uniqueName)
-	thumbPath := filepath.Join(a.config.ThumbPath, project.Slug, dateDir, uniqueName)
-
-	if processed.Processed {
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
+	// A retry of an upload that already landed: answer with the stored photo.
+	if meta.UploadID != nil {
+		if id, fn, err := a.db.GetPhotoIDByUploadID(ctx, *meta.UploadID); err == nil {
+			return &Photo{ID: id, Filename: fn, ProjectID: project.ID}, true, nil
 		}
-		if processed.NeedsTranscode {
-			// HEIC/HEIF must become a JPEG to be servable.
-			if err := SaveImage(processed.Image, photoPath, 95); err != nil {
-				log.Printf("save photo error: %v", err)
-				return nil, http.StatusInternalServerError, "save failed"
-			}
-		} else if err := SaveRaw(data, photoPath); err != nil {
-			// Store the upload byte-for-byte: lossless, and no encode on the
-			// request path.
-			log.Printf("save photo error: %v", err)
-			return nil, http.StatusInternalServerError, "save failed"
+	}
+
+	data, uerr := readUpload(file, a.config.MaxUploadMB*1024*1024)
+	if uerr != nil {
+		return nil, false, uerr
+	}
+	stored, uerr := a.saveImage(ctx, data, filepath.Join(project.Slug, dateDir()))
+	if uerr != nil {
+		if uerr.Status == http.StatusUnsupportedMediaType {
+			log.Printf("upload rejected: %s (%d bytes, filename=%q, project=%s)", uerr.Msg, len(data), file.Filename, project.Slug)
 		}
-		a.thumbs.Enqueue(data, thumbPath, thumbQuality)
-	} else {
-		if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save raw error: %v", err)
-			return nil, http.StatusInternalServerError, "save failed"
-		}
-		thumbPath = "" // no thumbnail for unprocessable formats
+		return nil, false, uerr
 	}
 
 	// Validate tag
@@ -133,38 +82,33 @@ func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipa
 		workerNamePtr = &meta.WorkerName
 	}
 	if meta.BatchID != "" {
-		batchPtr = &meta.BatchID
+		b := truncate(meta.BatchID, 50)
+		batchPtr = &b
 	}
 	if file.Filename != "" {
-		fn := file.Filename
+		fn := truncate(file.Filename, 500)
 		origFilename = &fn
 	}
-	if thumbPath != "" {
-		thumbPathPtr = &thumbPath
-	}
+	thumbPathPtr = &stored.ThumbPath
 
-	fileSize := len(data)
-	var width, height *int
-	if processed.Processed {
-		w, h := processed.Width, processed.Height
-		width, height = &w, &h
-	}
+	fileSize := stored.Size
+	w, h := stored.Width, stored.Height
 
 	photo := &Photo{
 		ProjectID:          project.ID,
 		WorkerID:           meta.WorkerID,
 		WorkerNameOverride: workerNamePtr,
-		Filename:           uniqueName,
+		Filename:           stored.Filename,
 		OriginalFilename:   origFilename,
 		Caption:            captionPtr,
 		Tag:                tagPtr,
-		Lat:                processed.EXIF.Lat,
-		Lng:                processed.EXIF.Lng,
-		TakenAt:            processed.EXIF.TakenAt,
+		Lat:                stored.EXIF.Lat,
+		Lng:                stored.EXIF.Lng,
+		TakenAt:            stored.EXIF.TakenAt,
 		FileSize:           &fileSize,
-		Width:              width,
-		Height:             height,
-		StoragePath:        photoPath,
+		Width:              &w,
+		Height:             &h,
+		StoragePath:        stored.StoragePath,
 		ThumbPath:          thumbPathPtr,
 		UploadBatch:        batchPtr,
 		BuildingID:         meta.BuildingID,
@@ -172,13 +116,32 @@ func (a *App) storeUploadedPhoto(c echo.Context, project *Project, file *multipa
 		TenantID:           meta.TenantID,
 		TenantName:         meta.TenantName,
 		Scope:              meta.Scope,
+		ClientUploadID:     meta.UploadID,
 	}
 
 	if err := a.db.InsertPhoto(ctx, photo); err != nil {
+		removeFiles(stored.StoragePath, stored.ThumbPath)
+		// Two copies of the same upload racing: the other one won, use it.
+		if meta.UploadID != nil && isUniqueViolation(err) {
+			if id, fn, e2 := a.db.GetPhotoIDByUploadID(ctx, *meta.UploadID); e2 == nil {
+				return &Photo{ID: id, Filename: fn, ProjectID: project.ID}, true, nil
+			}
+		}
 		log.Printf("insert photo error: %v", err)
-		return nil, http.StatusInternalServerError, "database error"
+		return nil, false, badUpload(http.StatusInternalServerError, "database error")
 	}
-	return photo, 0, ""
+	return photo, false, nil
+}
+
+// truncate caps a client-supplied string to n bytes (at a rune boundary).
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // ─── Upload API (JSON response — consumed by upload.js) ──────────
@@ -199,10 +162,11 @@ func (a *App) UploadPhoto(c echo.Context) error {
 	projectID, _ := strconv.Atoi(projectIDStr)
 
 	workerIDStr := c.FormValue("worker_id")
-	workerName := c.FormValue("worker_name")
-	caption := c.FormValue("caption")
+	workerName := truncate(strings.TrimSpace(c.FormValue("worker_name")), 200)
+	caption := truncate(c.FormValue("caption"), maxCaptionLen)
 	tag := c.FormValue("tag")
 	batchID := c.FormValue("batch_id")
+	uploadID := cleanUploadID(c.FormValue("upload_id"))
 
 	var workerID *int
 	if workerIDStr != "" {
@@ -262,30 +226,44 @@ func (a *App) UploadPhoto(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "no file uploaded"})
 	}
 
-	log.Printf("upload: project=%s file=%s worker=%v building=%s unit=%s", project.Slug, file.Filename, workerIDStr, intOrNil(buildingID), intOrNil(unitID))
+	log.Printf("upload: project=%s file=%q worker=%v building=%s unit=%s", project.Slug, file.Filename, workerIDStr, intOrNil(buildingID), intOrNil(unitID))
 
-	photo, status, errMsg := a.storeUploadedPhoto(c, project, file, photoMeta{
+	photo, dup, uerr := a.storeUploadedPhoto(c, project, file, photoMeta{
 		WorkerID:   workerID,
 		WorkerName: workerName,
 		Caption:    caption,
 		Tag:        tag,
 		BatchID:    batchID,
+		UploadID:   uploadID,
 		BuildingID: buildingID,
 		UnitID:     unitID,
 		Scope:      scope,
 	})
-	if status != 0 {
-		return c.JSON(status, map[string]string{"error": errMsg})
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
 
-	log.Printf("upload complete: id=%d file=%s project=%s", photo.ID, photo.Filename, project.Slug)
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
+	resp := map[string]interface{}{
 		"id":       photo.ID,
 		"filename": photo.Filename,
 		"status":   "ok",
-	})
+	}
+	if dup {
+		resp["duplicate"] = true
+		log.Printf("upload duplicate: id=%d upload_id=%s (already stored)", photo.ID, *uploadID)
+	} else {
+		log.Printf("upload complete: id=%d file=%s project=%s", photo.ID, photo.Filename, project.Slug)
+	}
+	return c.JSON(http.StatusOK, resp)
 }
+
+// maxCaptionLen bounds free text from contributors.
+const maxCaptionLen = 2000
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,98}[a-z0-9])?$`)
+
+// validSlug: lowercase letters, digits and inner dashes, at most 100 chars.
+func validSlug(s string) bool { return slugPattern.MatchString(s) }
 
 // ─── Photos API (JSON) ──────────────────────────────────────────
 
@@ -366,6 +344,14 @@ func (a *App) CreateProject(c echo.Context) error {
 	if slug == "" {
 		return c.String(http.StatusBadRequest, "Could not derive a slug from that name — please type one.")
 	}
+	// The slug becomes a URL segment and a storage directory, so new slugs are
+	// held to lowercase letters, digits and dashes. (Older projects keep theirs.)
+	if !validSlug(slug) {
+		return c.String(http.StatusBadRequest, "Slugs may only use lowercase letters, numbers and dashes (for example \"lakeview-plaza\").")
+	}
+	if len(name) > 300 || len(address) > 1000 || len(description) > 4000 {
+		return c.String(http.StatusBadRequest, "Name, address or description is too long.")
+	}
 
 	// The slug column is UNIQUE. Check up front and return a clear, user-facing
 	// message instead of a raw 500 that HTMX silently discards on a non-2xx.
@@ -389,8 +375,10 @@ func (a *App) CreateProject(c echo.Context) error {
 			return c.String(http.StatusConflict,
 				fmt.Sprintf("Slug %q is already taken — enter a different one.", slug))
 		}
-		return c.String(http.StatusInternalServerError, "Failed to create project: "+err.Error())
+		log.Printf("create project error: %v", err)
+		return c.String(http.StatusInternalServerError, "Failed to create project.")
 	}
+	auditLog(c, "project.create", map[string]interface{}{"id": project.ID, "slug": project.Slug})
 
 	// Return HTML fragment for HTMX
 	ap := AdminProject{Project: *project, PhotoCount: 0}
@@ -433,16 +421,21 @@ func (a *App) RegisterWorker(c echo.Context) error {
 }
 
 func (a *App) CreateWorker(c echo.Context) error {
-	name := c.FormValue("name")
+	name := strings.TrimSpace(c.FormValue("name"))
 	if name == "" {
 		return c.String(http.StatusBadRequest, "Name is required")
+	}
+	if len(name) > 100 {
+		return c.String(http.StatusBadRequest, "Name is too long")
 	}
 
 	shortCode := uuid.New().String()[:8]
 	worker, err := a.db.CreateWorker(c.Request().Context(), name, shortCode)
 	if err != nil {
-		return c.String(http.StatusInternalServerError, "Failed to create worker: "+err.Error())
+		log.Printf("create worker error: %v", err)
+		return c.String(http.StatusInternalServerError, "Failed to create worker.")
 	}
+	auditLog(c, "worker.create", map[string]interface{}{"id": worker.ID, "name": worker.Name})
 
 	return renderFragment(c, "worker-item", worker)
 }
@@ -517,6 +510,11 @@ func (a *App) UpdatePhoto(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 	}
 
+	if body.Caption != nil {
+		t := truncate(*body.Caption, maxCaptionLen)
+		body.Caption = &t
+	}
+
 	// Validate tag enum
 	if body.Tag != nil && *body.Tag != "" {
 		switch *body.Tag {
@@ -540,6 +538,9 @@ func (a *App) UpdatePhoto(c echo.Context) error {
 
 // ─── Rotate Photo ────────────────────────────────────────────────
 
+// POST /api/photo/:id/rotate — non-destructive: the rotation is stored and
+// applied to the thumbnail and the displayed copy; the original file is never
+// rewritten, so rotating can't lose quality or EXIF, and can always be undone.
 func (a *App) RotatePhoto(c echo.Context) error {
 	ctx := c.Request().Context()
 
@@ -554,10 +555,9 @@ func (a *App) RotatePhoto(c echo.Context) error {
 	if err := c.Bind(&body); err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 	}
-	if body.Direction == "" {
-		body.Direction = "cw"
-	}
-	if body.Direction != "cw" && body.Direction != "ccw" && body.Direction != "180" {
+	delta := map[string]int{"": 90, "cw": 90, "ccw": 270, "180": 180}
+	d, ok := delta[body.Direction]
+	if !ok {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "direction must be cw, ccw, or 180"})
 	}
 
@@ -565,28 +565,42 @@ func (a *App) RotatePhoto(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "photo not found"})
 	}
+	newRot := (photo.Rotation + d) % 360
 
-	thumbPath := ""
-	if photo.ThumbPath != nil {
-		thumbPath = *photo.ThumbPath
+	w, h := photo.Width, photo.Height
+	if d != 180 && w != nil && h != nil {
+		w, h = h, w
 	}
 
-	newW, newH, err := RotateFile(photo.StoragePath, thumbPath, body.Direction)
-	if err != nil {
-		log.Printf("rotate error: id=%d err=%v", id, err)
+	// Re-render the thumbnail first, so the UI's cache-busted reload shows the
+	// new orientation; only then record it.
+	if photo.ThumbPath != nil && *photo.ThumbPath != "" {
+		rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		err := renderThumbFile(rctx, photo.StoragePath, *photo.ThumbPath, newRot)
+		cancel()
+		if err != nil {
+			log.Printf("rotate: thumbnail render failed: id=%d err=%v", id, err)
+			c.Response().Header().Set("Retry-After", "10")
+			return c.JSON(http.StatusServiceUnavailable, map[string]string{"error": "rotation failed — try again"})
+		}
+	}
+	if err := a.db.SetPhotoRotation(ctx, id, newRot, w, h); err != nil {
+		log.Printf("rotate: db update failed: id=%d err=%v", id, err)
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "rotation failed"})
 	}
 
-	// Update dimensions in DB
-	a.db.UpdatePhotoDimensions(ctx, id, newW, newH)
-
-	log.Printf("rotated photo: id=%d direction=%s new=%dx%d", id, body.Direction, newW, newH)
-	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	log.Printf("rotated photo: id=%d rotation=%d", id, newRot)
+	resp := map[string]interface{}{"status": "ok", "rotation": newRot}
+	if w != nil && h != nil {
+		resp["width"], resp["height"] = *w, *h
+	}
+	return c.JSON(http.StatusOK, resp)
 }
 
 // ─── Delete Photo ────────────────────────────────────────────────
 
-// DELETE /api/photo/:id — remove a project photo (DB row + full-size + thumb).
+// DELETE /api/photo/:id — staff only. Removes the row, the original, the
+// thumbnail and any rotated copies.
 func (a *App) DeletePhoto(c echo.Context) error {
 	ctx := c.Request().Context()
 
@@ -604,18 +618,9 @@ func (a *App) DeletePhoto(c echo.Context) error {
 		log.Printf("delete photo error: id=%d err=%v", id, err)
 		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "delete failed"})
 	}
+	removePhotoFiles(photo.StoragePath, photo.ThumbPath) // best effort — the row is gone
 
-	// Best-effort file cleanup — row is already gone.
-	if err := os.Remove(photo.StoragePath); err != nil && !os.IsNotExist(err) {
-		log.Printf("remove photo file warning: id=%d path=%s err=%v", id, photo.StoragePath, err)
-	}
-	if photo.ThumbPath != nil && *photo.ThumbPath != "" {
-		if err := os.Remove(*photo.ThumbPath); err != nil && !os.IsNotExist(err) {
-			log.Printf("remove thumb file warning: id=%d path=%s err=%v", id, *photo.ThumbPath, err)
-		}
-	}
-
-	log.Printf("photo deleted: id=%d file=%s project=%d", id, photo.Filename, photo.ProjectID)
+	auditLog(c, "photo.delete", map[string]interface{}{"id": id, "file": photo.Filename, "project": photo.ProjectID})
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -630,10 +635,3 @@ func renderFragment(c echo.Context, name string, data interface{}) error {
 	return c.HTML(http.StatusOK, buf.String())
 }
 
-func isAllowedExt(ext string) bool {
-	switch ext {
-	case ".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif":
-		return true
-	}
-	return false
-}

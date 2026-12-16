@@ -1,6 +1,7 @@
 package main
 
 import (
+	"html"
 	"bytes"
 	"fmt"
 	"log"
@@ -140,13 +141,14 @@ func (a *App) ListInspectors(c echo.Context) error {
 		Email string `json:"email"`
 	}
 
+	_, staff := a.staff.Identify(c.Request())
 	result := make([]inspectorResponse, 0, len(inspectors))
 	for _, u := range inspectors {
-		result = append(result, inspectorResponse{
-			ID:    u.ID,
-			Name:  u.FullName(),
-			Email: u.Email,
-		})
+		r := inspectorResponse{ID: u.ID, Name: u.FullName()}
+		if staff { // staff email addresses are only shown to signed-in staff
+			r.Email = u.Email
+		}
+		result = append(result, r)
 	}
 
 	return c.JSON(http.StatusOK, result)
@@ -172,9 +174,18 @@ func (a *App) SearchInspectors(c echo.Context) error {
 	if len(inspectors) == 0 {
 		msg := "No inspectors found"
 		if query != "" {
-			msg = "No inspectors matching \"" + query + "\""
+			msg = "No inspectors matching \u201c" + html.EscapeString(truncate(query, 100)) + "\u201d"
 		}
 		return c.HTML(http.StatusOK, `<div class="p-3 text-sm text-gray-500 text-center">`+msg+`</div>`)
+	}
+	// Staff email addresses are only shown to signed-in staff.
+	if _, staff := a.staff.Identify(c.Request()); !staff {
+		redacted := make([]FyxtUser, len(inspectors))
+		copy(redacted, inspectors)
+		for i := range redacted {
+			redacted[i].Email = ""
+		}
+		inspectors = redacted
 	}
 
 	// Render the inspector-results fragment

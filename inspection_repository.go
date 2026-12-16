@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -25,6 +24,8 @@ type InspectionPhoto struct {
 	Width        *int      `json:"width,omitempty"`
 	Height       *int      `json:"height,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
+
+	ClientUploadID *string `json:"-"` // per-photo idempotency key (upload_id / client_photo_id)
 }
 
 // InspectionListItem is a detailed view for listing inspections with photo counts (API use).
@@ -72,11 +73,11 @@ func (db *DB) CreateInspectionPhotosTables(ctx context.Context) error {
 func (db *DB) InsertInspectionPhoto(ctx context.Context, p *InspectionPhoto) error {
 	err := db.pool.QueryRow(ctx, `
 		INSERT INTO inspection_photos (inspection_id, item_id, adhoc_item_id, filename, storage_path,
-		                                thumb_path, caption, lat, lng, file_size, width, height)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+		                                thumb_path, caption, lat, lng, file_size, width, height, client_upload_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 		RETURNING id, created_at
 	`, p.InspectionID, p.ItemID, p.AdhocItemID, p.Filename, p.StoragePath,
-		p.ThumbPath, p.Caption, p.Lat, p.Lng, p.FileSize, p.Width, p.Height,
+		p.ThumbPath, p.Caption, p.Lat, p.Lng, p.FileSize, p.Width, p.Height, p.ClientUploadID,
 	).Scan(&p.ID, &p.CreatedAt)
 	if err != nil {
 		return fmt.Errorf("insert inspection photo: %w", err)
@@ -481,41 +482,11 @@ func (db *DB) GetAdhocPhotoCountsByInspection(ctx context.Context, inspectionID 
 	return counts, nil
 }
 
-// UpdateInspectionPhotoDimensions updates width/height for a processed inspection photo.
-func (db *DB) UpdateInspectionPhotoDimensions(ctx context.Context, photoID, width, height int) error {
-	_, err := db.pool.Exec(ctx, `
-		UPDATE inspection_photos SET width = $2, height = $3 WHERE id = $1
-	`, photoID, width, height)
-	return err
-}
-
 // ─── Save Completed Inspection (Single Transaction) ─────────────
 // SaveCompletedInspection persists an entire inspection — header, checklist
 // results, ad-hoc items, and photo attachment records — in one atomic
 // database transaction. If any step fails the whole operation is rolled back,
 // guaranteeing data integrity for offline-sync and normal submission flows.
-
-// CompletedInspectionSubmission bundles everything needed to persist
-// a finished (or in-progress) inspection in a single transaction.
-type CompletedInspectionSubmission struct {
-	// Header fields
-	TemplateID    *int                       `json:"template_id,omitempty"`
-	PropertyID    int                        `json:"property_id"`
-	PropertyName  string                     `json:"property_name"`
-	BuildingID    *int                       `json:"building_id,omitempty"`
-	UnitID        *int                       `json:"unit_id,omitempty"`
-	InspectorID   *string                    `json:"inspector_id,omitempty"`
-	InspectorName string                     `json:"inspector_name"`
-	Notes         *string                    `json:"notes,omitempty"`
-	Complete      bool                       `json:"complete"` // true → status='completed', false → 'in_progress'
-
-	// Checklist results
-	Responses  []InspectionItemSubmission `json:"responses"`
-	AdhocItems []AdhocItemSubmission      `json:"adhoc_items,omitempty"`
-
-	// Photo attachment records (already written to disk — this saves the DB rows)
-	Photos []InspectionPhotoRecord `json:"photos,omitempty"`
-}
 
 // InspectionPhotoRecord is the metadata for a single photo attachment to be
 // batch-inserted as part of a completed inspection save. The file should
@@ -532,150 +503,4 @@ type InspectionPhotoRecord struct {
 	FileSize    *int     `json:"file_size,omitempty"`
 	Width       *int     `json:"width,omitempty"`
 	Height      *int     `json:"height,omitempty"`
-}
-
-// SaveCompletedInspectionResult contains the IDs produced by the transaction.
-type SaveCompletedInspectionResult struct {
-	Inspection *Inspection `json:"inspection"`
-	AdhocIDs   []int       `json:"adhoc_ids,omitempty"`  // ordered adhoc item IDs (same order as submission)
-	PhotoIDs   []int       `json:"photo_ids,omitempty"`  // ordered photo IDs (same order as submission)
-}
-
-// SaveCompletedInspection atomically persists a full inspection in one transaction:
-//  1. Insert the inspection header row.
-//  2. Pre-populate template responses (unanswered) then upsert submitted statuses.
-//  3. Insert ad-hoc checklist items.
-//  4. Batch-insert photo attachment records, linking to the correct item/adhoc IDs.
-//
-// On any error the transaction is rolled back so no partial data is left behind.
-func (db *DB) SaveCompletedInspection(ctx context.Context, sub CompletedInspectionSubmission) (*SaveCompletedInspectionResult, error) {
-	tx, err := db.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("begin transaction: %w", err)
-	}
-	defer tx.Rollback(ctx)
-
-	// ── Step 1: Insert inspection header ──────────────────────────
-	status := "in_progress"
-	if sub.Complete {
-		status = "completed"
-	}
-
-	var insp Inspection
-	err = tx.QueryRow(ctx, `
-		INSERT INTO inspections (template_id, property_id, property_name, building_id, unit_id,
-		                         inspector_id, inspector_name, status, notes,
-		                         completed_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
-		        CASE WHEN $8 = 'completed' THEN NOW() ELSE NULL END)
-		RETURNING id, template_id, property_id, property_name, building_id, unit_id,
-		          inspector_id, inspector_name, status, notes, created_at, updated_at, completed_at
-	`, sub.TemplateID, sub.PropertyID, sub.PropertyName, sub.BuildingID, sub.UnitID,
-		sub.InspectorID, sub.InspectorName, status, sub.Notes).Scan(
-		&insp.ID, &insp.TemplateID, &insp.PropertyID, &insp.PropertyName,
-		&insp.BuildingID, &insp.UnitID, &insp.InspectorID, &insp.InspectorName,
-		&insp.Status, &insp.Notes, &insp.CreatedAt, &insp.UpdatedAt, &insp.CompletedAt,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("insert inspection header: %w", err)
-	}
-
-	// ── Step 2: Batch-insert checklist results ────────────────────
-
-	// Pre-populate all template items as unanswered (status = NULL) if template-based
-	if sub.TemplateID != nil && *sub.TemplateID > 0 {
-		_, err = tx.Exec(ctx, `
-			INSERT INTO inspection_responses (inspection_id, item_id)
-			SELECT $1, i.id
-			FROM inspection_template_items i
-			JOIN inspection_template_categories c ON i.category_id = c.id
-			WHERE c.template_id = $2
-		`, insp.ID, *sub.TemplateID)
-		if err != nil {
-			return nil, fmt.Errorf("pre-populate template responses: %w", err)
-		}
-	}
-
-	// Upsert each submitted response (sets actual pass/fail/needs_attention status)
-	for _, resp := range sub.Responses {
-		if !ValidItemStatuses[resp.Status] {
-			log.Printf("SaveCompletedInspection: skipping invalid status %q for item %d", resp.Status, resp.ItemID)
-			continue
-		}
-		_, err = tx.Exec(ctx, `
-			INSERT INTO inspection_responses (inspection_id, item_id, status, notes, updated_at)
-			VALUES ($1, $2, $3, $4, NOW())
-			ON CONFLICT (inspection_id, item_id)
-			DO UPDATE SET status = $3, notes = $4, updated_at = NOW()
-		`, insp.ID, resp.ItemID, resp.Status, resp.Notes)
-		if err != nil {
-			return nil, fmt.Errorf("upsert response for item %d: %w", resp.ItemID, err)
-		}
-	}
-
-	// ── Step 3: Insert ad-hoc items ───────────────────────────────
-	adhocIDs := make([]int, 0, len(sub.AdhocItems))
-	for i, adhoc := range sub.AdhocItems {
-		catName := adhoc.CategoryName
-		if catName == "" {
-			catName = "Ad-hoc Items"
-		}
-		var statusStr *string
-		if adhoc.Status != nil {
-			s := string(*adhoc.Status)
-			statusStr = &s
-		}
-		var adhocID int
-		err = tx.QueryRow(ctx, `
-			INSERT INTO inspection_adhoc_items (inspection_id, category_name, label, description, status, notes, sort_order)
-			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			RETURNING id
-		`, insp.ID, catName, adhoc.Label, adhoc.Description, statusStr, adhoc.Notes, i+1).Scan(&adhocID)
-		if err != nil {
-			return nil, fmt.Errorf("insert adhoc item %q: %w", adhoc.Label, err)
-		}
-		adhocIDs = append(adhocIDs, adhocID)
-	}
-
-	// ── Step 4: Batch-insert photo attachment records ─────────────
-	photoIDs := make([]int, 0, len(sub.Photos))
-	for _, photo := range sub.Photos {
-		// Resolve the item linkage
-		var itemID *int
-		var adhocItemID *int
-
-		if photo.ItemID != nil && *photo.ItemID > 0 {
-			// Link to a template checklist item
-			itemID = photo.ItemID
-		} else if photo.AdhocIndex != nil && *photo.AdhocIndex >= 0 && *photo.AdhocIndex < len(adhocIDs) {
-			// Link to an ad-hoc item using the index → ID mapping from step 3
-			aid := adhocIDs[*photo.AdhocIndex]
-			adhocItemID = &aid
-		}
-
-		var photoID int
-		err = tx.QueryRow(ctx, `
-			INSERT INTO inspection_photos (inspection_id, item_id, adhoc_item_id, filename, storage_path,
-			                                thumb_path, caption, lat, lng, file_size, width, height)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-			RETURNING id
-		`, insp.ID, itemID, adhocItemID, photo.Filename, photo.StoragePath,
-			photo.ThumbPath, photo.Caption, photo.Lat, photo.Lng, photo.FileSize, photo.Width, photo.Height,
-		).Scan(&photoID)
-		if err != nil {
-			return nil, fmt.Errorf("insert photo %q: %w", photo.Filename, err)
-		}
-		photoIDs = append(photoIDs, photoID)
-	}
-
-	// ── Commit ────────────────────────────────────────────────────
-	if err := tx.Commit(ctx); err != nil {
-		return nil, fmt.Errorf("commit transaction: %w", err)
-	}
-
-	return &SaveCompletedInspectionResult{
-		Inspection: &insp,
-		AdhocIDs:   adhocIDs,
-		PhotoIDs:   photoIDs,
-	}, nil
 }

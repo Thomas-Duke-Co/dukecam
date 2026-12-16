@@ -56,6 +56,9 @@ type Photo struct {
 	TenantID   *int
 	TenantName *string
 	Scope      *string
+
+	ClientUploadID *string // per-photo idempotency key from the client (upload_id)
+	Rotation       int     // user rotation, clockwise degrees; the original is never rotated
 }
 
 // PhotoWithWorker includes the resolved worker name from a JOIN.
@@ -626,14 +629,14 @@ func (db *DB) InsertPhoto(ctx context.Context, p *Photo) error {
 			project_id, worker_id, worker_name_override, filename,
 			original_filename, caption, tag, lat, lng, taken_at,
 			file_size, width, height, storage_path, thumb_path, upload_batch,
-			building_id, unit_id, tenant_id, tenant_name, scope
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+			building_id, unit_id, tenant_id, tenant_name, scope, client_upload_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
 		RETURNING id, uploaded_at
 	`,
 		p.ProjectID, p.WorkerID, p.WorkerNameOverride, p.Filename,
 		p.OriginalFilename, p.Caption, p.Tag, p.Lat, p.Lng, p.TakenAt,
 		p.FileSize, p.Width, p.Height, p.StoragePath, p.ThumbPath, p.UploadBatch,
-		p.BuildingID, p.UnitID, p.TenantID, p.TenantName, p.Scope,
+		p.BuildingID, p.UnitID, p.TenantID, p.TenantName, p.Scope, p.ClientUploadID,
 	).Scan(&p.ID, &p.UploadedAt)
 }
 
@@ -642,24 +645,17 @@ func (db *DB) GetPhotoByID(ctx context.Context, id int) (*Photo, error) {
 	err := db.pool.QueryRow(ctx, `
 		SELECT id, project_id, worker_id, worker_name_override, filename,
 		       original_filename, caption, tag, lat, lng, taken_at, uploaded_at,
-		       file_size, width, height, storage_path, thumb_path, upload_batch
+		       file_size, width, height, storage_path, thumb_path, upload_batch, rotation
 		FROM photos WHERE id = $1
 	`, id).Scan(
 		&p.ID, &p.ProjectID, &p.WorkerID, &p.WorkerNameOverride, &p.Filename,
 		&p.OriginalFilename, &p.Caption, &p.Tag, &p.Lat, &p.Lng, &p.TakenAt, &p.UploadedAt,
-		&p.FileSize, &p.Width, &p.Height, &p.StoragePath, &p.ThumbPath, &p.UploadBatch,
+		&p.FileSize, &p.Width, &p.Height, &p.StoragePath, &p.ThumbPath, &p.UploadBatch, &p.Rotation,
 	)
 	if err != nil {
 		return nil, err
 	}
 	return &p, nil
-}
-
-func (db *DB) UpdatePhotoDimensions(ctx context.Context, photoID, width, height int) error {
-	_, err := db.pool.Exec(ctx, `
-		UPDATE photos SET width = $2, height = $3 WHERE id = $1
-	`, photoID, width, height)
-	return err
 }
 
 func (db *DB) UpdatePhotoAnnotations(ctx context.Context, photoID int, caption, tag *string) error {

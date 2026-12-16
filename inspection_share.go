@@ -250,7 +250,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-siz
 		stats.Total, stats.Passed, stats.Failed, stats.NeedsAttention, stats.ProgressPct,
 		catSB.String(),
 		createdAt,
-		host, insp.ID,
+		escapeHTML(host), insp.ID,
 	)
 }
 

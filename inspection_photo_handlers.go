@@ -1,41 +1,119 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 )
 
-// ─── Upload Inspection Item Photo ────────────────────────────────
+// ─── Shared inspection photo storage ────────────────────────────
 
-// POST /api/inspections/:id/items/:itemId/photos — upload a photo for a specific checklist item.
-// Accepts multipart/form-data with a "file" field and optional "caption" field.
-// Returns JSON with the new photo record on success.
+// storeInspectionPhoto validates and stores one inspection photo through the
+// shared pipeline. p carries the linkage (inspection, item/adhoc item, caption,
+// client upload id). Returns the stored photo, whether it was already stored
+// under the same upload id, or a handled failure.
+func (a *App) storeInspectionPhoto(ctx context.Context, data []byte, p InspectionPhoto) (*InspectionPhoto, bool, *uploadError) {
+	if p.ClientUploadID != nil {
+		if id, err := a.db.GetInspectionPhotoIDByUploadID(ctx, *p.ClientUploadID); err == nil {
+			if existing, err := a.db.GetInspectionPhotoByID(ctx, id); err == nil {
+				return existing, true, nil
+			}
+		}
+	}
+	stored, uerr := a.saveImage(ctx, data, filepath.Join("inspections", dateDir()))
+	if uerr != nil {
+		return nil, false, uerr
+	}
+	p.Filename = stored.Filename
+	p.StoragePath = stored.StoragePath
+	thumb := stored.ThumbPath
+	p.ThumbPath = &thumb
+	size, w, h := stored.Size, stored.Width, stored.Height
+	p.FileSize, p.Width, p.Height = &size, &w, &h
+	if p.Lat == nil || p.Lng == nil {
+		p.Lat, p.Lng = stored.EXIF.Lat, stored.EXIF.Lng
+	}
+	if p.Caption != nil {
+		cp := truncate(*p.Caption, maxCaptionLen)
+		p.Caption = &cp
+	}
+	if err := a.db.InsertInspectionPhoto(ctx, &p); err != nil {
+		removeFiles(stored.StoragePath, stored.ThumbPath)
+		if p.ClientUploadID != nil && isUniqueViolation(err) {
+			if id, e2 := a.db.GetInspectionPhotoIDByUploadID(ctx, *p.ClientUploadID); e2 == nil {
+				if existing, e3 := a.db.GetInspectionPhotoByID(ctx, id); e3 == nil {
+					return existing, true, nil
+				}
+			}
+		}
+		log.Printf("insert inspection photo error: %v", err)
+		return nil, false, badUpload(http.StatusInternalServerError, "database error")
+	}
+	return &p, false, nil
+}
+
+// readFormImage reads an uploaded image field. noFile is true when the field is
+// absent (an htmx form submitted with nothing picked).
+func (a *App) readFormImage(c echo.Context, field string) (data []byte, noFile bool, uerr *uploadError) {
+	file, err := c.FormFile(field)
+	if err != nil {
+		return nil, true, badUpload(http.StatusBadRequest, "no file uploaded")
+	}
+	data, uerr = readUpload(file, a.config.MaxUploadMB*1024*1024)
+	return data, false, uerr
+}
+
+func optionalCaption(c echo.Context) *string {
+	if s := strings.TrimSpace(c.FormValue("caption")); s != "" {
+		return &s
+	}
+	return nil
+}
+
+func inspectionPhotoJSON(p *InspectionPhoto, dup bool) map[string]interface{} {
+	out := map[string]interface{}{
+		"id":            p.ID,
+		"inspection_id": p.InspectionID,
+		"filename":      p.Filename,
+		"thumb_url":     fmt.Sprintf("/api/inspections/photos/%d/thumb", p.ID),
+		"full_url":      fmt.Sprintf("/api/inspections/photos/%d", p.ID),
+		"file_size":     p.FileSize,
+		"width":         p.Width,
+		"height":        p.Height,
+		"status":        "ok",
+	}
+	if p.ItemID != nil {
+		out["item_id"] = *p.ItemID
+	}
+	if p.AdhocItemID != nil {
+		out["adhoc_item_id"] = *p.AdhocItemID
+	}
+	if dup {
+		out["duplicate"] = true
+	}
+	return out
+}
+
+// ─── Upload Inspection Item Photo (JSON) ────────────────────────
+
+// POST /api/inspections/:id/items/:itemId/photos — upload a photo for a checklist
+// item. Multipart "file" (+ optional caption, upload_id). JSON response.
 func (a *App) UploadInspectionItemPhoto(c echo.Context) error {
 	ctx := c.Request().Context()
-
-	// Parse inspection ID
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid inspection id"})
 	}
-
-	// Parse item ID from URL path
 	itemID, err := strconv.Atoi(c.Param("itemId"))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid item id"})
 	}
-
-	// Validate inspection exists and is not completed
 	insp, err := a.db.GetInspectionByID(ctx, inspectionID)
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "inspection not found"})
@@ -43,350 +121,84 @@ func (a *App) UploadInspectionItemPhoto(c echo.Context) error {
 	if insp.Status == "completed" {
 		return c.JSON(http.StatusConflict, map[string]string{"error": "cannot add photos to a completed inspection"})
 	}
-
-	// Read uploaded file
-	file, err := c.FormFile("file")
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "no file uploaded"})
+	data, _, uerr := a.readFormImage(c, "file")
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-
-	src, err := file.Open()
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "cannot open file"})
-	}
-	defer src.Close()
-
-	data, err := io.ReadAll(src)
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "cannot read file"})
-	}
-
-	// Validate file size
-	maxBytes := a.config.MaxUploadMB * 1024 * 1024
-	if len(data) > maxBytes {
-		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{
-			"error": fmt.Sprintf("file too large (max %dMB)", a.config.MaxUploadMB),
-		})
-	}
-	if len(data) == 0 {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "empty file"})
-	}
-
-	// Validate image extension
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext == "" || !isAllowedExt(ext) {
-		ext = ".jpg"
-	}
-
-	log.Printf("inspection photo upload: inspection=%d item=%d file=%s size=%d",
-		inspectionID, itemID, file.Filename, len(data))
-
-	// Process image (decode, orient, thumbnail, EXIF)
-	processed, err := ProcessUpload(data)
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid image file"})
-	}
-
-	// Generate unique filename and date-based directory
-	uniqueName := uuid.New().String()[:32] + ext
-	dateDir := time.Now().Format("2006/01/02")
-	slug := "inspections"
-
-	photoPath := filepath.Join(a.config.StoragePath, slug, dateDir, uniqueName)
-	thumbPath := filepath.Join(a.config.ThumbPath, slug, dateDir, uniqueName)
-
-	if processed.Processed {
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
-		}
-		if processed.NeedsTranscode {
-			// HEIC/HEIF must become a JPEG to be servable.
-			if err := SaveImage(processed.Image, photoPath, 95); err != nil {
-				log.Printf("save inspection photo error: %v", err)
-				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-			}
-		} else if err := SaveRaw(data, photoPath); err != nil {
-			// Store the upload byte-for-byte: lossless, and no encode on the
-			// request path.
-			log.Printf("save inspection photo error: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-		}
-		a.thumbs.Enqueue(data, thumbPath, thumbQuality)
-	} else {
-		// Can't process (e.g., HEIC) — save raw bytes
-		if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save raw inspection photo error: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-		}
-		thumbPath = ""
-	}
-
-	// Optional caption
-	caption := strings.TrimSpace(c.FormValue("caption"))
-	var captionPtr *string
-	if caption != "" {
-		captionPtr = &caption
-	}
-
-	// Optional thumb path
-	var thumbPathPtr *string
-	if thumbPath != "" {
-		thumbPathPtr = &thumbPath
-	}
-
-	// Dimensions
-	fileSize := len(data)
-	var width, height *int
-	if processed.Processed {
-		w, h := processed.Width, processed.Height
-		width, height = &w, &h
-	}
-
-	// Build photo record using the canonical model from inspection_repository.go
-	photo := &InspectionPhoto{
-		InspectionID: inspectionID,
-		ItemID:       &itemID,
-		Filename:     uniqueName,
-		StoragePath:  photoPath,
-		ThumbPath:    thumbPathPtr,
-		Caption:      captionPtr,
-		FileSize:     &fileSize,
-		Width:        width,
-		Height:       height,
-		Lat:          processed.EXIF.Lat,
-		Lng:          processed.EXIF.Lng,
-	}
-
-	// Insert into database
-	if err := a.db.InsertInspectionPhoto(ctx, photo); err != nil {
-		log.Printf("insert inspection photo error: %v", err)
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "database error"})
-	}
-
-	log.Printf("inspection photo uploaded: id=%d inspection=%d item=%d file=%s",
-		photo.ID, inspectionID, itemID, uniqueName)
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"id":            photo.ID,
-		"inspection_id": inspectionID,
-		"item_id":       itemID,
-		"filename":      uniqueName,
-		"thumb_url":     fmt.Sprintf("/api/inspections/photos/%d/thumb", photo.ID),
-		"full_url":      fmt.Sprintf("/api/inspections/photos/%d", photo.ID),
-		"file_size":     fileSize,
-		"width":         width,
-		"height":        height,
-		"status":        "ok",
+	photo, dup, uerr := a.storeInspectionPhoto(ctx, data, InspectionPhoto{
+		InspectionID:   inspectionID,
+		ItemID:         &itemID,
+		Caption:        optionalCaption(c),
+		ClientUploadID: cleanUploadID(c.FormValue("upload_id")),
 	})
+	if uerr != nil {
+		return failUpload(c, uerr)
+	}
+	log.Printf("inspection photo uploaded: id=%d inspection=%d item=%d dup=%v", photo.ID, inspectionID, itemID, dup)
+	return c.JSON(http.StatusOK, inspectionPhotoJSON(photo, dup))
 }
 
-// ─── Upload General Inspection Photo ─────────────────────────────
+// ─── Upload General Inspection Photo (JSON) ─────────────────────
 
-// POST /api/inspections/:id/photos — upload a photo attached to an inspection (optionally linked to an item).
-// Form fields: file (required), item_id (optional), adhoc_item_id (optional), caption (optional).
-// Returns JSON with photo ID and thumbnail URL.
+// POST /api/inspections/:id/photos — multipart "file" with optional item_id /
+// adhoc_item_id / caption / upload_id. JSON response.
 func (a *App) UploadInspectionPhoto(c echo.Context) error {
 	ctx := c.Request().Context()
-
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid inspection id"})
 	}
-
-	// Validate inspection exists
 	if _, err := a.db.GetInspectionByID(ctx, inspectionID); err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "inspection not found"})
 	}
-
-	// Optional item linkage
-	var itemID *int
-	if idStr := c.FormValue("item_id"); idStr != "" {
-		if id, err := strconv.Atoi(idStr); err == nil && id > 0 {
-			itemID = &id
-		}
+	data, _, uerr := a.readFormImage(c, "file")
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-
-	var adhocItemID *int
-	if idStr := c.FormValue("adhoc_item_id"); idStr != "" {
-		if id, err := strconv.Atoi(idStr); err == nil && id > 0 {
-			adhocItemID = &id
-		}
-	}
-
-	caption := c.FormValue("caption")
-
-	// Read uploaded file
-	file, err := c.FormFile("file")
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "no file uploaded"})
-	}
-
-	src, err := file.Open()
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "cannot open file"})
-	}
-	defer src.Close()
-
-	data, err := io.ReadAll(src)
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "cannot read file"})
-	}
-
-	maxBytes := a.config.MaxUploadMB * 1024 * 1024
-	if len(data) > maxBytes {
-		return c.JSON(http.StatusRequestEntityTooLarge, map[string]string{
-			"error": fmt.Sprintf("file too large (max %dMB)", a.config.MaxUploadMB),
-		})
-	}
-	if len(data) == 0 {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "empty file"})
-	}
-
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext == "" || !isAllowedExt(ext) {
-		ext = ".jpg"
-	}
-
-	processed, err := ProcessUpload(data)
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid image"})
-	}
-
-	uniqueName := uuid.New().String()[:32] + ext
-	dateDir := time.Now().Format("2006/01/02")
-	slug := "inspections"
-
-	photoPath := filepath.Join(a.config.StoragePath, slug, dateDir, uniqueName)
-	thumbPath := filepath.Join(a.config.ThumbPath, slug, dateDir, uniqueName)
-
-	if processed.Processed {
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
-		}
-		if processed.NeedsTranscode {
-			if err := SaveImage(processed.Image, photoPath, 95); err != nil {
-				log.Printf("save inspection photo error: %v", err)
-				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-			}
-		} else if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save inspection photo error: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-		}
-		a.thumbs.Enqueue(data, thumbPath, thumbQuality)
-	} else {
-		if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save raw inspection photo error: %v", err)
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "save failed"})
-		}
-		thumbPath = ""
-	}
-
-	var captionPtr, thumbPathPtr *string
-	if caption != "" {
-		captionPtr = &caption
-	}
-	if thumbPath != "" {
-		thumbPathPtr = &thumbPath
-	}
-
-	fileSize := len(data)
-	var width, height *int
-	if processed.Processed {
-		w, h := processed.Width, processed.Height
-		width, height = &w, &h
-	}
-
-	photo := &InspectionPhoto{
-		InspectionID: inspectionID,
-		ItemID:       itemID,
-		AdhocItemID:  adhocItemID,
-		Filename:     uniqueName,
-		StoragePath:  photoPath,
-		ThumbPath:    thumbPathPtr,
-		Caption:      captionPtr,
-		FileSize:     &fileSize,
-		Width:        width,
-		Height:       height,
-		Lat:          processed.EXIF.Lat,
-		Lng:          processed.EXIF.Lng,
-	}
-
-	if err := a.db.InsertInspectionPhoto(ctx, photo); err != nil {
-		log.Printf("insert inspection photo error: %v", err)
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "database error"})
-	}
-
-	log.Printf("inspection photo uploaded: id=%d inspection=%d item=%v", photo.ID, inspectionID, itemID)
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"id":        photo.ID,
-		"filename":  uniqueName,
-		"thumb_url": fmt.Sprintf("/api/inspections/photos/%d/thumb", photo.ID),
-		"full_url":  fmt.Sprintf("/api/inspections/photos/%d", photo.ID),
-		"status":    "ok",
+	photo, dup, uerr := a.storeInspectionPhoto(ctx, data, InspectionPhoto{
+		InspectionID:   inspectionID,
+		ItemID:         optionalPositiveInt(c.FormValue("item_id")),
+		AdhocItemID:    optionalPositiveInt(c.FormValue("adhoc_item_id")),
+		Caption:        optionalCaption(c),
+		ClientUploadID: cleanUploadID(c.FormValue("upload_id")),
 	})
+	if uerr != nil {
+		return failUpload(c, uerr)
+	}
+	log.Printf("inspection photo uploaded: id=%d inspection=%d dup=%v", photo.ID, inspectionID, dup)
+	return c.JSON(http.StatusOK, inspectionPhotoJSON(photo, dup))
 }
 
-// ─── Serve Inspection Photo (full size) ──────────────────────────
-
-// GET /api/inspections/photos/:id — serve the full-size inspection photo.
-func (a *App) ServeInspectionPhoto(c echo.Context) error {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "invalid photo id")
+func optionalPositiveInt(s string) *int {
+	if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
+		return &n
 	}
-
-	photo, err := a.db.GetInspectionPhotoByID(c.Request().Context(), id)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusNotFound, "photo not found")
-	}
-
-	return c.File(photo.StoragePath)
+	return nil
 }
 
-// ─── Serve Inspection Photo Thumbnail ────────────────────────────
+// ─── Delete Inspection Photo (JSON) ─────────────────────────────
 
-// GET /api/inspections/photos/:id/thumb — serve the thumbnail (falls back to full-size).
-func (a *App) ServeInspectionPhotoThumb(c echo.Context) error {
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "invalid photo id")
-	}
-
-	photo, err := a.db.GetInspectionPhotoByID(c.Request().Context(), id)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusNotFound, "photo not found")
-	}
-
-	if photo.ThumbPath != nil && *photo.ThumbPath != "" {
-		return c.File(*photo.ThumbPath)
-	}
-	return c.File(photo.StoragePath)
-}
-
-// ─── Delete Inspection Photo ─────────────────────────────────────
-
-// DELETE /api/inspections/:id/photos/:photoId — delete a photo from an inspection.
+// DELETE /api/inspections/:id/photos/:photoId — staff only.
 func (a *App) DeleteInspectionPhotoHandler(c echo.Context) error {
 	ctx := c.Request().Context()
-
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid inspection id"})
 	}
-
 	photoID, err := strconv.Atoi(c.Param("photoId"))
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid photo id"})
 	}
-
+	photo, err := a.db.GetInspectionPhotoByID(ctx, photoID)
+	if err != nil || photo.InspectionID != inspectionID {
+		return c.JSON(http.StatusNotFound, map[string]string{"error": "photo not found"})
+	}
 	if err := a.db.DeleteInspectionPhoto(ctx, inspectionID, photoID); err != nil {
 		log.Printf("delete inspection photo error: %v", err)
 		return c.JSON(http.StatusNotFound, map[string]string{"error": "photo not found"})
 	}
-
+	removePhotoFiles(photo.StoragePath, photo.ThumbPath)
+	auditLog(c, "inspection_photo.delete", map[string]interface{}{"id": photoID, "inspection": inspectionID})
 	return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -465,215 +277,65 @@ func (a *App) GetItemPhotosHTML(c echo.Context) error {
 	return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, itemID, photos))
 }
 
-// ─── Photo Rendering Helpers ─────────────────────────────────────
-
-// renderItemPhotosHTML produces a horizontal scrollable strip of photo thumbnails.
-func renderItemPhotosHTML(photos []InspectionPhoto) string {
-	if len(photos) == 0 {
-		return ""
-	}
-
-	var sb strings.Builder
-	sb.WriteString(`<div class="flex gap-2 mt-2 overflow-x-auto pb-1 -mx-1 px-1">`)
-	for _, p := range photos {
-		sb.WriteString(fmt.Sprintf(
-			`<button type="button" onclick="openLightbox(%d)" class="flex-shrink-0 rounded-lg overflow-hidden border border-gray-200 hover:border-duke-teal transition-colors focus:outline-none focus:ring-2 focus:ring-duke-teal/50">
-				<img src="/api/inspections/photos/%d/thumb" alt="%s" loading="lazy" class="w-16 h-16 object-cover" />
-			</button>`,
-			p.ID, p.ID, escapeHTML(stringOrEmpty(p.Caption)),
-		))
-	}
-	sb.WriteString(`</div>`)
-	return sb.String()
-}
-
-// renderPhotoUploadBtnHTML produces the camera button for attaching photos to a checklist item.
-func renderPhotoUploadBtnHTML(inspectionID, itemID int, isAdhoc bool) string {
-	adhocStr := "false"
-	if isAdhoc {
-		adhocStr = "true"
-	}
-	return fmt.Sprintf(
-		`<button type="button" onclick="openPhotoCapture(%d, %d, %s)"
-			class="flex items-center gap-1 px-2 py-1.5 text-[11px] text-gray-400 hover:text-duke-teal bg-gray-50 hover:bg-gray-100 rounded-lg transition-colors active:scale-95"
-			title="Attach photo">
-			<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-				<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
-				<path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
-			</svg>
-			<span>Photo</span>
-		</button>`,
-		inspectionID, itemID, adhocStr,
-	)
-}
-
-// stringOrEmpty returns the dereferenced string or empty.
-func stringOrEmpty(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
 // ─── HTMX Photo Handlers (return HTML gallery fragments) ─────────
 
-// POST /api/inspections/:id/item/:itemId/photo — HTMX multipart upload.
-// Uses "photo" file field (matches the HTMX file input name="photo" with capture="environment").
-// Returns the complete photo gallery HTML fragment for this item.
+// POST /api/inspections/:id/item/:itemId/photo — htmx multipart upload, field
+// "photo" (+ optional upload_id). Returns the item's gallery fragment; a bad
+// file gets a 4xx with a plain-text reason.
 func (a *App) UploadInspectionItemPhotoHTMX(c echo.Context) error {
 	ctx := c.Request().Context()
-
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid inspection id")
 	}
-
 	itemID, err := strconv.Atoi(c.Param("itemId"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid item id")
 	}
-
-	// Read uploaded file — field name is "photo" (from the HTMX file input)
-	file, err := c.FormFile("photo")
-	if err != nil {
-		// No file selected — return existing gallery unchanged
+	data, noFile, uerr := a.readFormImage(c, "photo")
+	if noFile && c.Request().Header.Get("HX-Request") != "" {
 		photos, _ := a.db.GetInspectionPhotosByItem(ctx, inspectionID, itemID)
 		return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, itemID, photos))
 	}
-
-	src, err := file.Open()
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "cannot open file")
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-	defer src.Close()
-
-	data, err := io.ReadAll(src)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "cannot read file")
+	photo, dup, uerr := a.storeInspectionPhoto(ctx, data, InspectionPhoto{
+		InspectionID:   inspectionID,
+		ItemID:         &itemID,
+		ClientUploadID: cleanUploadID(c.FormValue("upload_id")),
+	})
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-
-	maxBytes := a.config.MaxUploadMB * 1024 * 1024
-	if len(data) > maxBytes || len(data) == 0 {
-		photos, _ := a.db.GetInspectionPhotosByItem(ctx, inspectionID, itemID)
-		return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, itemID, photos))
-	}
-
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext == "" || !isAllowedExt(ext) {
-		ext = ".jpg"
-	}
-
-	processed, err := ProcessUpload(data)
-	if err != nil {
-		photos, _ := a.db.GetInspectionPhotosByItem(ctx, inspectionID, itemID)
-		return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, itemID, photos))
-	}
-
-	uniqueName := uuid.New().String()[:32] + ext
-	dateDir := time.Now().Format("2006/01/02")
-
-	photoPath := filepath.Join(a.config.StoragePath, "inspections", dateDir, uniqueName)
-	thumbPath := filepath.Join(a.config.ThumbPath, "inspections", dateDir, uniqueName)
-
-	if processed.Processed {
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
-		}
-		if processed.NeedsTranscode {
-			if err := SaveImage(processed.Image, photoPath, 95); err != nil {
-				log.Printf("save inspection photo error: %v", err)
-				return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-			}
-		} else if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save inspection photo error: %v", err)
-			return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-		}
-		a.thumbs.Enqueue(data, thumbPath, thumbQuality)
-	} else {
-		if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save raw inspection photo error: %v", err)
-			return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-		}
-		thumbPath = ""
-	}
-
-	var thumbPathPtr *string
-	if thumbPath != "" {
-		thumbPathPtr = &thumbPath
-	}
-	fileSize := len(data)
-	var width, height *int
-	if processed.Processed {
-		w, h := processed.Width, processed.Height
-		width, height = &w, &h
-	}
-
-	photo := &InspectionPhoto{
-		InspectionID: inspectionID,
-		ItemID:       &itemID,
-		Filename:     uniqueName,
-		StoragePath:  photoPath,
-		ThumbPath:    thumbPathPtr,
-		FileSize:     &fileSize,
-		Width:        width,
-		Height:       height,
-		Lat:          processed.EXIF.Lat,
-		Lng:          processed.EXIF.Lng,
-	}
-
-	if err := a.db.InsertInspectionPhoto(ctx, photo); err != nil {
-		log.Printf("insert inspection photo error: %v", err)
-		return echo.NewHTTPError(http.StatusInternalServerError, "database error")
-	}
-
-	log.Printf("inspection photo uploaded (HTMX): id=%d inspection=%d item=%d", photo.ID, inspectionID, itemID)
-
-	// Return complete updated gallery for this item
+	log.Printf("inspection photo uploaded (htmx): id=%d inspection=%d item=%d dup=%v", photo.ID, inspectionID, itemID, dup)
 	photos, _ := a.db.GetInspectionPhotosByItem(ctx, inspectionID, itemID)
 	return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, itemID, photos))
 }
 
-// DELETE /api/inspections/:id/photo/:photoId — HTMX delete with hx-confirm.
-// Returns the updated photo gallery HTML for the item the photo belonged to.
+// DELETE /api/inspections/:id/photo/:photoId — staff only (htmx, hx-confirm).
+// Returns the updated gallery for the item the photo belonged to.
 func (a *App) DeleteInspectionItemPhotoHTMX(c echo.Context) error {
 	ctx := c.Request().Context()
-
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid inspection id")
 	}
-
 	photoID, err := strconv.Atoi(c.Param("photoId"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid photo id")
 	}
-
-	// Get photo info before deleting (need item ID + file paths)
 	photo, err := a.db.GetInspectionPhotoByID(ctx, photoID)
-	if err != nil {
+	if err != nil || photo.InspectionID != inspectionID {
 		return echo.NewHTTPError(http.StatusNotFound, "photo not found")
 	}
-
-	// Delete from DB
 	if err := a.db.DeleteInspectionPhoto(ctx, inspectionID, photoID); err != nil {
 		log.Printf("delete inspection photo error: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "Failed to delete photo")
 	}
+	removePhotoFiles(photo.StoragePath, photo.ThumbPath)
+	auditLog(c, "inspection_photo.delete", map[string]interface{}{"id": photoID, "inspection": inspectionID})
 
-	// Clean up files (best-effort)
-	if err := os.Remove(photo.StoragePath); err != nil && !os.IsNotExist(err) {
-		log.Printf("remove inspection photo file warning: %v", err)
-	}
-	if photo.ThumbPath != nil && *photo.ThumbPath != "" {
-		if err := os.Remove(*photo.ThumbPath); err != nil && !os.IsNotExist(err) {
-			log.Printf("remove inspection thumb warning: %v", err)
-		}
-	}
-
-	log.Printf("inspection photo deleted (HTMX): id=%d inspection=%d", photoID, inspectionID)
-
-	// Return updated gallery for the item (template or ad-hoc)
 	if photo.ItemID != nil && *photo.ItemID > 0 {
 		photos, _ := a.db.GetInspectionPhotosByItem(ctx, inspectionID, *photo.ItemID)
 		return c.HTML(http.StatusOK, renderPhotoGalleryHTML(inspectionID, *photo.ItemID, photos))
@@ -912,116 +574,36 @@ func pluralS(n int) string {
 
 // ─── HTMX Ad-hoc Photo Upload ────────────────────────────────────
 
-// POST /api/inspections/:id/adhoc/:adhocId/photo — HTMX multipart upload for ad-hoc items.
-// Returns the complete ad-hoc photo gallery HTML fragment.
+// POST /api/inspections/:id/adhoc/:adhocId/photo — multipart field "photo"
+// (+ optional upload_id). Used by the web UI (htmx) and the iPhone app.
+// Returns the ad-hoc item's gallery fragment; a bad file gets a 4xx.
 func (a *App) UploadAdhocItemPhotoHTMX(c echo.Context) error {
 	ctx := c.Request().Context()
-
 	inspectionID, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid inspection id")
 	}
-
 	adhocItemID, err := strconv.Atoi(c.Param("adhocId"))
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid adhoc item id")
 	}
-
-	// Read uploaded file — field name is "photo" (from the HTMX file input)
-	file, err := c.FormFile("photo")
-	if err != nil {
-		// No file selected — return existing gallery unchanged
+	data, noFile, uerr := a.readFormImage(c, "photo")
+	if noFile && c.Request().Header.Get("HX-Request") != "" {
 		photos, _ := a.db.GetInspectionPhotosByAdhocItem(ctx, inspectionID, adhocItemID)
 		return c.HTML(http.StatusOK, renderAdhocPhotoGalleryHTML(inspectionID, adhocItemID, photos))
 	}
-
-	src, err := file.Open()
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "cannot open file")
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-	defer src.Close()
-
-	data, err := io.ReadAll(src)
-	if err != nil {
-		return echo.NewHTTPError(http.StatusBadRequest, "cannot read file")
+	photo, dup, uerr := a.storeInspectionPhoto(ctx, data, InspectionPhoto{
+		InspectionID:   inspectionID,
+		AdhocItemID:    &adhocItemID,
+		ClientUploadID: cleanUploadID(c.FormValue("upload_id")),
+	})
+	if uerr != nil {
+		return failUpload(c, uerr)
 	}
-
-	// Validate size
-	maxBytes := a.config.MaxUploadMB * 1024 * 1024
-	if len(data) > maxBytes || len(data) == 0 {
-		photos, _ := a.db.GetInspectionPhotosByAdhocItem(ctx, inspectionID, adhocItemID)
-		return c.HTML(http.StatusOK, renderAdhocPhotoGalleryHTML(inspectionID, adhocItemID, photos))
-	}
-
-	ext := strings.ToLower(filepath.Ext(file.Filename))
-	if ext == "" || !isAllowedExt(ext) {
-		ext = ".jpg"
-	}
-
-	// Process image (orient, thumbnail, EXIF)
-	processed, _ := ProcessUpload(data)
-
-	uniqueName := uuid.New().String()[:32] + ext
-	dateDir := time.Now().Format("2006/01/02")
-
-	photoPath := filepath.Join(a.config.StoragePath, "inspections", dateDir, uniqueName)
-	thumbPath := filepath.Join(a.config.ThumbPath, "inspections", dateDir, uniqueName)
-
-	if processed.Processed {
-		thumbQuality := 80
-		if ext == ".png" {
-			thumbQuality = 0
-		}
-		if processed.NeedsTranscode {
-			if err := SaveImage(processed.Image, photoPath, 95); err != nil {
-				log.Printf("save adhoc inspection photo error: %v", err)
-				return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-			}
-		} else if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save adhoc inspection photo error: %v", err)
-			return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-		}
-		a.thumbs.Enqueue(data, thumbPath, thumbQuality)
-	} else {
-		if err := SaveRaw(data, photoPath); err != nil {
-			log.Printf("save raw adhoc inspection photo error: %v", err)
-			return echo.NewHTTPError(http.StatusInternalServerError, "save failed")
-		}
-		thumbPath = ""
-	}
-
-	var thumbPathPtr *string
-	if thumbPath != "" {
-		thumbPathPtr = &thumbPath
-	}
-	fileSize := len(data)
-	var width, height *int
-	if processed.Processed {
-		w, h := processed.Width, processed.Height
-		width, height = &w, &h
-	}
-
-	photo := &InspectionPhoto{
-		InspectionID: inspectionID,
-		AdhocItemID:  &adhocItemID,
-		Filename:     uniqueName,
-		StoragePath:  photoPath,
-		ThumbPath:    thumbPathPtr,
-		FileSize:     &fileSize,
-		Width:        width,
-		Height:       height,
-		Lat:          processed.EXIF.Lat,
-		Lng:          processed.EXIF.Lng,
-	}
-
-	if err := a.db.InsertInspectionPhoto(ctx, photo); err != nil {
-		log.Printf("insert adhoc inspection photo error: %v", err)
-		return echo.NewHTTPError(http.StatusInternalServerError, "database error")
-	}
-
-	log.Printf("adhoc inspection photo uploaded (HTMX): id=%d inspection=%d adhoc_item=%d", photo.ID, inspectionID, adhocItemID)
-
-	// Return complete updated gallery
+	log.Printf("adhoc inspection photo uploaded: id=%d inspection=%d adhoc_item=%d dup=%v", photo.ID, inspectionID, adhocItemID, dup)
 	photos, _ := a.db.GetInspectionPhotosByAdhocItem(ctx, inspectionID, adhocItemID)
 	return c.HTML(http.StatusOK, renderAdhocPhotoGalleryHTML(inspectionID, adhocItemID, photos))
 }

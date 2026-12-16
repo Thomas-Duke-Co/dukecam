@@ -236,13 +236,6 @@ func (c *fyxtAppClient) doOnce(ctx context.Context, method, path string, body, o
 	return nil
 }
 
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n]
-}
-
 func (c *fyxtAppClient) accessToken(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

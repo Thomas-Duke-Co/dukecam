@@ -80,15 +80,20 @@ func (p *POSDB) ListProperties(ctx context.Context) ([]POSProperty, error) {
 	return out, rows.Err()
 }
 
-// ListUnits returns the suites for a building with the current tenant name.
+// ListUnits returns the suites for a building, one row per suite, with the
+// tenant that occupies it today. The endpoint behind this is public (anyone can
+// contribute photos), so only leases that are in effect and have started are
+// shown — a signed lease that hasn't started yet is not public knowledge.
 func (p *POSDB) ListUnits(ctx context.Context, buildingID int) ([]POSUnit, error) {
 	rows, err := p.pool.Query(ctx, `
-		SELECT u.id, u.suite, COALESCE(t.name, '')
+		SELECT DISTINCT ON (u.suite, u.id) u.id, u.suite, COALESCE(t.name, '')
 		FROM units u
-		LEFT JOIN leases l ON l.unit_id = u.id AND l.status NOT IN ('terminated','expired')
+		LEFT JOIN leases l ON l.unit_id = u.id
+		     AND l.status IN ('active', 'mtm')
+		     AND (l.lease_start IS NULL OR l.lease_start <= CURRENT_DATE)
 		LEFT JOIN tenants t ON t.id = l.tenant_id
 		WHERE u.building_id = $1
-		ORDER BY u.suite`, buildingID)
+		ORDER BY u.suite, u.id, l.lease_start DESC NULLS LAST`, buildingID)
 	if err != nil {
 		return nil, err
 	}
