@@ -241,6 +241,13 @@
                             countReq.onsuccess = function() {
                                 totalPending += (countReq.result || 0);
                             };
+                            // upload.js v3 marks waiting photos 'queued'
+                            if (storeName === 'upload_queue') {
+                                var queuedReq = store.index(indexName).count('queued');
+                                queuedReq.onsuccess = function() {
+                                    totalPending += (queuedReq.result || 0);
+                                };
+                            }
                         }
                         // Also count 'error' status items for inspection stores
                         if (storeName !== 'upload_queue' && store.indexNames.contains(indexName)) {
@@ -278,6 +285,71 @@
         if (!navigator.onLine) {
             updateOfflineUI();
         }
+    })();
+    </script>
+
+    <!-- Global toast + htmx error handling -->
+    <script>
+    (function() {
+        // Small global toast. Pages may define their own showToast; this one is
+        // always available as window.dukecamToast.
+        function dukecamToast(message, type) {
+            var container = document.getElementById('toast-container');
+            if (!container) {
+                container = document.createElement('div');
+                container.id = 'toast-container';
+                container.className = 'fixed bottom-5 left-1/2 -translate-x-1/2 z-[2000] flex flex-col gap-2 pointer-events-none';
+                document.body.appendChild(container);
+            }
+            var colors = { success: 'bg-green-600', error: 'bg-red-600', warning: 'bg-amber-600' };
+            var toast = document.createElement('div');
+            toast.className = 'toast max-w-[90vw] px-4 py-2.5 rounded-lg text-white text-sm font-medium shadow-lg ' + (colors[type] || 'bg-gray-800');
+            toast.textContent = message;
+            container.appendChild(toast);
+            requestAnimationFrame(function() { toast.classList.add('show'); });
+            setTimeout(function() {
+                toast.classList.remove('show');
+                setTimeout(function() { toast.remove(); }, 300);
+            }, type === 'error' ? 5000 : 3500);
+        }
+        window.dukecamToast = dukecamToast;
+        if (typeof window.showToast !== 'function') window.showToast = dukecamToast;
+
+        function staffLoginUrl() {
+            return '/staff/login?next=' + encodeURIComponent(location.pathname + location.search);
+        }
+        window.dukecamStaffLoginUrl = staffLoginUrl;
+
+        function responseMessage(xhr) {
+            var text = ((xhr && xhr.responseText) || '').trim();
+            try {
+                var j = JSON.parse(text);
+                if (j && (j.message || j.error)) return String(j.message || j.error);
+            } catch (e) { /* plain text */ }
+            if (text && text.length <= 300 && text.charAt(0) !== '<') return text;
+            return 'Request failed (HTTP ' + ((xhr && xhr.status) || '?') + ')';
+        }
+
+        // Staff-only actions (hx-delete on inspection photos / ad-hoc items, ...)
+        // come back 403 + X-Staff-Login when not signed in.
+        document.addEventListener('htmx:responseError', function(evt) {
+            var xhr = evt.detail && evt.detail.xhr;
+            if (!xhr || evt.detail.dukecamHandled) return;
+            if (xhr.status === 403 && xhr.getResponseHeader('X-Staff-Login')) {
+                evt.detail.dukecamHandled = true;
+                var msg = responseMessage(xhr);
+                if (!/[.!?]$/.test(msg)) msg += '.';
+                if (confirm(msg + ' Sign in now?')) window.location.href = staffLoginUrl();
+                return;
+            }
+            evt.detail.dukecamHandled = true;
+            dukecamToast(responseMessage(xhr), 'error');
+        });
+
+        document.addEventListener('htmx:sendError', function(evt) {
+            if (evt.detail && evt.detail.dukecamHandled) return;
+            dukecamToast('Network error — check your connection and try again.', 'error');
+        });
     })();
     </script>
 
