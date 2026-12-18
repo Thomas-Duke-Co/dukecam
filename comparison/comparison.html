@@ -168,6 +168,27 @@
             text-decoration: none; font-weight: 700; font-size: 16px;
         }
 
+        /* Phones: stack the cards, let the stats wrap, tighten the table */
+        @media (max-width: 640px) {
+            .page { padding: 24px 14px; }
+            .header { margin-bottom: 32px; }
+            .header h1 { font-size: 26px; }
+            .header .subtitle { font-size: 16px; }
+            .header .logo-row { gap: 12px; flex-wrap: wrap; }
+            .header .logo-row img { height: 28px; }
+            .savings-hero { padding: 28px 16px; margin-bottom: 32px; }
+            .savings-hero .amount { font-size: 52px; }
+            .savings-hero .period { font-size: 20px; }
+            .savings-row { flex-wrap: wrap; gap: 10px; }
+            .savings-stat { flex: 1 1 calc(50% - 10px); padding: 14px 10px; }
+            .savings-stat .num { font-size: 24px; }
+            .comparison { overflow-x: auto; }
+            .comp-table thead th { padding: 10px 8px; font-size: 11px; letter-spacing: 0; }
+            .comp-table td { padding: 10px 8px; font-size: 13px; }
+            .screenshot-grid, .cost-grid { grid-template-columns: 1fr; gap: 16px; }
+            .cost-card { padding: 20px; }
+        }
+
         @media print {
             body { background: white; }
             .page { padding: 20px; }
