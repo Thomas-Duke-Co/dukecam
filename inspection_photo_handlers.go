@@ -443,8 +443,8 @@ func renderPhotoGalleryHTML(inspectionID, itemID int, photos []InspectionPhoto) 
 		))
 	}
 
-	sb.WriteString(`</div>`)  // close upload row
-	sb.WriteString(`</div>`)  // close gallery container
+	sb.WriteString(`</div>`) // close upload row
+	sb.WriteString(`</div>`) // close gallery container
 
 	return sb.String()
 }
@@ -534,8 +534,8 @@ func renderAdhocPhotoGalleryHTML(inspectionID, adhocItemID int, photos []Inspect
 		))
 	}
 
-	sb.WriteString(`</div>`)  // close upload row
-	sb.WriteString(`</div>`)  // close gallery container
+	sb.WriteString(`</div>`) // close upload row
+	sb.WriteString(`</div>`) // close gallery container
 
 	return sb.String()
 }

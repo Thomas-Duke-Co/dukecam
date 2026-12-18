@@ -1,8 +1,8 @@
 package main
 
 import (
-	"errors"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -28,29 +28,29 @@ var ValidItemStatuses = map[ItemStatus]bool{
 
 // Inspection is a live or completed inspection record.
 type Inspection struct {
-	ID             int        `json:"id"`
-	TemplateID     *int       `json:"template_id,omitempty"`
-	PropertyID     int        `json:"property_id"`
-	PropertyName   string     `json:"property_name"`
-	BuildingID     *int       `json:"building_id,omitempty"`
-	UnitID         *int       `json:"unit_id,omitempty"`
-	InspectorID    *string    `json:"inspector_id,omitempty"`
-	InspectorName  string     `json:"inspector_name"`
-	Status         string     `json:"status"` // draft, in_progress, completed
-	Notes          *string    `json:"notes,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	ID            int        `json:"id"`
+	TemplateID    *int       `json:"template_id,omitempty"`
+	PropertyID    int        `json:"property_id"`
+	PropertyName  string     `json:"property_name"`
+	BuildingID    *int       `json:"building_id,omitempty"`
+	UnitID        *int       `json:"unit_id,omitempty"`
+	InspectorID   *string    `json:"inspector_id,omitempty"`
+	InspectorName string     `json:"inspector_name"`
+	Status        string     `json:"status"` // draft, in_progress, completed
+	Notes         *string    `json:"notes,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	CompletedAt   *time.Time `json:"completed_at,omitempty"`
 }
 
 // InspectionResponse is a single checklist item's answer within an inspection.
 type InspectionResponse struct {
-	ID           int        `json:"id"`
-	InspectionID int        `json:"inspection_id"`
-	ItemID       int        `json:"item_id"`     // references inspection_template_items.id
-	Status       *ItemStatus `json:"status"`      // pass, fail, needs_attention, or null (unanswered)
-	Notes        *string    `json:"notes,omitempty"`
-	UpdatedAt    time.Time  `json:"updated_at"`
+	ID           int         `json:"id"`
+	InspectionID int         `json:"inspection_id"`
+	ItemID       int         `json:"item_id"` // references inspection_template_items.id
+	Status       *ItemStatus `json:"status"`  // pass, fail, needs_attention, or null (unanswered)
+	Notes        *string     `json:"notes,omitempty"`
+	UpdatedAt    time.Time   `json:"updated_at"`
 }
 
 // InspectionChecklistItem is a checklist item enriched with its current response (for rendering).
@@ -62,11 +62,11 @@ type InspectionChecklistItem struct {
 	RequirePhoto bool    `json:"require_photo"`
 	SortOrder    int     `json:"sort_order"`
 	// From response (if any)
-	ResponseID   *int        `json:"response_id,omitempty"`
-	Status       *ItemStatus `json:"status"`
-	ResponseNotes *string    `json:"response_notes,omitempty"`
+	ResponseID    *int        `json:"response_id,omitempty"`
+	Status        *ItemStatus `json:"status"`
+	ResponseNotes *string     `json:"response_notes,omitempty"`
 	// Ad-hoc flag (true if this item was added during the inspection, not from the template)
-	IsAdhoc      bool    `json:"is_adhoc,omitempty"`
+	IsAdhoc bool `json:"is_adhoc,omitempty"`
 }
 
 // InspectionChecklistCategory groups checklist items with their responses.
@@ -248,15 +248,15 @@ func (db *DB) GetInspectionChecklist(ctx context.Context, inspectionID int) (*In
 
 	for rows.Next() {
 		var (
-			catID, catSort                int
-			catName                       string
-			itemID, itemSort              int
-			itemLabel                     string
-			itemDesc                      *string
-			itemPhoto                     bool
-			respID                        *int
-			respStatus                    *ItemStatus
-			respNotes                     *string
+			catID, catSort   int
+			catName          string
+			itemID, itemSort int
+			itemLabel        string
+			itemDesc         *string
+			itemPhoto        bool
+			respID           *int
+			respStatus       *ItemStatus
+			respNotes        *string
 		)
 		if err := rows.Scan(
 			&catID, &catName, &catSort,
@@ -718,13 +718,13 @@ func (db *DB) GetAdhocItems(ctx context.Context, inspectionID int) ([]Inspection
 
 	for rows.Next() {
 		var (
-			id       int
-			catName  string
-			label    string
-			desc     *string
-			status   *string
-			notes    *string
-			sortOrd  int
+			id      int
+			catName string
+			label   string
+			desc    *string
+			status  *string
+			notes   *string
+			sortOrd int
 		)
 		if err := rows.Scan(&id, &catName, &label, &desc, &status, &notes, &sortOrd); err != nil {
 			return nil, fmt.Errorf("scan adhoc row: %w", err)
@@ -797,4 +797,3 @@ func (db *DB) GetAdhocItem(ctx context.Context, inspectionID, adhocID int) (*Ins
 		IsAdhoc:       true,
 	}, nil
 }
-

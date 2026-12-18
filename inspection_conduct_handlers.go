@@ -695,7 +695,6 @@ func renderChecklistItemHTML(inspectionID int, item InspectionChecklistItem, pho
 	)
 }
 
-
 // renderExistingAdhocItem answers a repeated ad-hoc create with the stored item.
 func (a *App) renderExistingAdhocItem(c echo.Context, inspectionID, adhocID int, categoryName string) error {
 	ctx := c.Request().Context()

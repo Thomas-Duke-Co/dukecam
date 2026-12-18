@@ -318,9 +318,15 @@ func decodeImageFile(ctx context.Context, path string) (image.Image, func(), err
 		return nil, nil, err
 	}
 	defer f.Close()
-	cfg, _, err := image.DecodeConfig(f)
+	cfg, format, err := image.DecodeConfig(f)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read header: %w", err)
+	}
+	// Only the allowlisted formats reach a decoder. Uploads can't store anything
+	// else, but files from before the upload gate could be, e.g. a TIFF named
+	// .jpg (imaging panics on crafted TIFFs: GHSA-q7pp-wcgr-pffx).
+	if _, ok := imageFormats[format]; !ok {
+		return nil, nil, fmt.Errorf("unsupported stored format %q", format)
 	}
 	pixels := int64(cfg.Width) * int64(cfg.Height)
 	if pixels > maxImagePixels {

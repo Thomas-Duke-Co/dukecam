@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"log"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -43,28 +45,60 @@ func clientIP(r *http.Request) string {
 
 // ─── Security headers ────────────────────────────────────────────
 
-// pageCSP fits the current pages: everything is served from this origin, but
+// pageCSP is the policy for pages. Everything is served from this origin, but
 // the templates use inline <script>/on* handlers and htmx needs eval. It still
 // blocks loading or sending data anywhere else, framing by other sites, <base>
-// hijacks and plugins.
-const pageCSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; " +
-	"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; " +
-	"font-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; " +
-	"frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+// hijacks and plugins. extra (CSP_EXTRA_ORIGINS) is added to script-src and
+// connect-src: for a script your CDN injects, such as a self-hosted analytics
+// tracker, which loads from and reports to its own origin.
+func pageCSP(extra []string) string {
+	add := ""
+	for _, o := range extra {
+		add += " " + o
+	}
+	return "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'" + add + "; " +
+		"style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; " +
+		"font-src 'self' data:; connect-src 'self'" + add + "; worker-src 'self'; manifest-src 'self'; " +
+		"frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'"
+}
+
+var cspOriginPattern = regexp.MustCompile(`^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?$`)
+
+// cleanCSPOrigins keeps well-formed https origins (scheme + host [+ port]) and
+// drops anything else, so a typo can't widen or break the policy.
+func cleanCSPOrigins(list []string) []string {
+	var out []string
+	for _, o := range list {
+		o = strings.TrimSuffix(strings.TrimSpace(o), "/")
+		if cspOriginPattern.MatchString(o) {
+			out = append(out, o)
+		} else if o != "" {
+			log.Printf("WARNING: ignoring CSP_EXTRA_ORIGINS entry %q (expected https://host)", o)
+		}
+	}
+	return out
+}
 
 // mediaCSP is for photo bytes: even if a browser were tricked into treating a
 // file as a document, it gets no scripts, no plugins and an opaque origin.
 const mediaCSP = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox"
 
-func securityHeaders(next echo.HandlerFunc) echo.HandlerFunc {
-	return func(c echo.Context) error {
-		h := c.Response().Header()
-		h.Set("X-Content-Type-Options", "nosniff")
-		h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		h.Set("X-Frame-Options", "SAMEORIGIN")
-		h.Set("Permissions-Policy", "camera=(self), geolocation=(self), microphone=(), payment=(), usb=()")
-		h.Set("Content-Security-Policy", pageCSP)
-		return next(c)
+// securityHeaders sets the headers every response carries. Pages and photos
+// are also marked noindex: galleries and inspections are open to anyone with
+// the link, but they don't belong in search results.
+func securityHeaders(extraOrigins []string) echo.MiddlewareFunc {
+	csp := pageCSP(cleanCSPOrigins(extraOrigins))
+	return func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c echo.Context) error {
+			h := c.Response().Header()
+			h.Set("X-Content-Type-Options", "nosniff")
+			h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+			h.Set("X-Frame-Options", "SAMEORIGIN")
+			h.Set("Permissions-Policy", "camera=(self), geolocation=(self), microphone=(), payment=(), usb=()")
+			h.Set("Content-Security-Policy", csp)
+			h.Set("X-Robots-Tag", "noindex, nofollow")
+			return next(c)
+		}
 	}
 }
 

@@ -35,30 +35,30 @@ type PropertyOSClient struct {
 
 // Building represents a property/building from PropertyOS.
 type Building struct {
-	ID              int     `json:"id"`
-	Name            string  `json:"name"`
-	Address         string  `json:"address"`
-	City            string  `json:"city"`
-	State           string  `json:"state"`
-	Zip             string  `json:"zip"`
-	PropertyType    string  `json:"property_type"`
-	TotalRSF        json.Number `json:"total_rsf"`
-	TotalUSF        json.Number `json:"total_usf"`
-	Floors          int     `json:"floors"`
-	YearBuilt       int     `json:"year_built"`
-	ParkingSpots    int     `json:"parking_spots"`
-	FyxtPropertyID  *string `json:"fyxt_property_id"`
-	REISPropertyID  *int    `json:"reis_property_id"`
-	Slug            string  `json:"slug"`
-	BuildingNumber  string  `json:"building_number"`
-	Active          bool    `json:"active"`
-	PMName          *string `json:"pm_name"`
+	ID             int         `json:"id"`
+	Name           string      `json:"name"`
+	Address        string      `json:"address"`
+	City           string      `json:"city"`
+	State          string      `json:"state"`
+	Zip            string      `json:"zip"`
+	PropertyType   string      `json:"property_type"`
+	TotalRSF       json.Number `json:"total_rsf"`
+	TotalUSF       json.Number `json:"total_usf"`
+	Floors         int         `json:"floors"`
+	YearBuilt      int         `json:"year_built"`
+	ParkingSpots   int         `json:"parking_spots"`
+	FyxtPropertyID *string     `json:"fyxt_property_id"`
+	REISPropertyID *int        `json:"reis_property_id"`
+	Slug           string      `json:"slug"`
+	BuildingNumber string      `json:"building_number"`
+	Active         bool        `json:"active"`
+	PMName         *string     `json:"pm_name"`
 }
 
 // BuildingDetail is the full building response including rent roll data.
 type BuildingDetail struct {
-	Building Building   `json:"building"`
-	RentRoll []RentRow  `json:"rentRoll"`
+	Building Building  `json:"building"`
+	RentRoll []RentRow `json:"rentRoll"`
 }
 
 // RentRow represents a single row in the rent roll (unit + tenant + lease info).

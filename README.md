@@ -61,7 +61,7 @@ DukeCam is built to be open for contributing and closed for destroying.
 
 - **Staff sign-in** is a [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/) application covering `/admin`, `/api/admin` and `/staff`. The server also verifies the Access JWT itself (signature, issuer, audience, expiry) on every staff action, so requests that skip Cloudflare, e.g. straight to the LAN port, can't act as staff. Set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD`; without them, staff actions are refused for everyone. Every staff action is written to the log as an `AUDIT` line with the signed-in email.
 - **Only real images are stored**: JPEG, PNG, WebP, GIF and HEIC (converted to JPEG). Files are checked by content, not name; the stored extension comes from the detected format; uploads are capped at 50 MB and 100 megapixels, so a small file that claims huge dimensions is rejected before decoding.
-- **Media is served inert**: looked up in the database (never by matching the URL against the disk), with an explicit image `Content-Type`, `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`. Pages carry a CSP that blocks loading or sending data to other sites.
+- **Media is served inert**: looked up in the database (never by matching the URL against the disk), with an explicit image `Content-Type`, `X-Content-Type-Options: nosniff` and a sandboxing `Content-Security-Policy`. Pages carry a CSP that blocks loading or sending data to other sites (add your analytics host with `CSP_EXTRA_ORIGINS`), and everything is marked `noindex` so galleries stay out of search results.
 - **Bounded resources**: a fixed number of uploads are processed at once (`UPLOAD_CONCURRENCY`), image decoding shares a megapixel budget (`DECODE_BUDGET_MP`), thumbnails render off the request path, and the container has a hard memory limit. State-changing requests are rate limited per client IP.
 - **Idempotent uploads**: clients send an `upload_id` per photo, so a retry after a lost response never stores a second copy.
 
@@ -162,6 +162,7 @@ All configuration is via environment variables (see [`.env.example`](.env.exampl
 | `STAFF_EMAILS` | — | Optional extra allowlist of staff emails or `@domains` |
 | `DISABLE_STAFF_AUTH` | `false` | `true` treats every visitor as staff — local development only |
 | `TRUSTED_PROXIES` | — | Tunnel host address(es) whose `CF-Connecting-IP` header is trusted |
+| `CSP_EXTRA_ORIGINS` | — | Extra origins pages may load scripts from and send data to, e.g. an analytics script your CDN injects (`https://analytics.example.com`) |
 | `UPLOAD_CONCURRENCY` | `4` | Uploads processed at once |
 | `DECODE_BUDGET_MP` | `64` | Megapixels decoded at once across the process |
 | `THUMB_WORKERS` | `2` | Thumbnail render workers |

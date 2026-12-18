@@ -40,9 +40,10 @@ type Config struct {
 	StaffEmails        []string // optional allowlist: emails or @domains
 	DisableStaffAuth   bool     // DISABLE_STAFF_AUTH=true: everyone is staff (local dev only)
 
-	TrustedProxies    string // peers whose CF-Connecting-IP header is trusted (tunnel host)
-	UploadConcurrency int    // uploads processed at once (each may hold a 50 MB file)
-	DecodeBudgetMP    int64  // megapixels decoded at once across the process
+	TrustedProxies    string   // peers whose CF-Connecting-IP header is trusted (tunnel host)
+	CSPExtraOrigins   []string // extra script/connect origins, e.g. an analytics host your CDN injects
+	UploadConcurrency int      // uploads processed at once (each may hold a 50 MB file)
+	DecodeBudgetMP    int64    // megapixels decoded at once across the process
 	ThumbWorkers      int
 }
 
@@ -77,12 +78,12 @@ func loadConfig() Config {
 		maxMB = v
 	}
 	return Config{
-		DatabaseURL: getEnv("DATABASE_URL", "postgres://trevor@localhost:5432/dukecam"),
-		StoragePath: getEnv("STORAGE_PATH", "/data/photos"),
-		ThumbPath:   getEnv("THUMB_PATH", "/data/thumbs"),
-		BaseURL:     getEnv("BASE_URL", "https://dukecam.thomasduke.io"),
-		MaxUploadMB: maxMB,
-		Port:        port,
+		DatabaseURL:     getEnv("DATABASE_URL", "postgres://trevor@localhost:5432/dukecam"),
+		StoragePath:     getEnv("STORAGE_PATH", "/data/photos"),
+		ThumbPath:       getEnv("THUMB_PATH", "/data/thumbs"),
+		BaseURL:         getEnv("BASE_URL", "https://dukecam.thomasduke.io"),
+		MaxUploadMB:     maxMB,
+		Port:            port,
 		FyxtURL:         getEnv("FYXT_URL", "https://open.apifyxt.com"),
 		FyxtAPIKey:      getEnv("FYXT_API_KEY", ""),
 		FyxtSchema:      getEnv("FYXT_SCHEMA", "thomasduke"),
@@ -98,6 +99,7 @@ func loadConfig() Config {
 		DisableStaffAuth:   strings.EqualFold(getEnv("DISABLE_STAFF_AUTH", ""), "true"),
 
 		TrustedProxies:    getEnv("TRUSTED_PROXIES", ""),
+		CSPExtraOrigins:   splitList(getEnv("CSP_EXTRA_ORIGINS", "")),
 		UploadConcurrency: envInt("UPLOAD_CONCURRENCY", 4),
 		DecodeBudgetMP:    int64(envInt("DECODE_BUDGET_MP", 64)),
 		ThumbWorkers:      envInt("THUMB_WORKERS", 2),
@@ -135,10 +137,10 @@ func getEnv(key, fallback string) string {
 func (a *App) registerRoutes(e *echo.Echo) {
 	// Per-IP limits on top of the global write limit (see main): the costly
 	// endpoints get their own, tighter budgets.
-	syncLimit := rateLimit(30, 10)      // offline inspection sync (large JSON bodies)
-	rotateLimit := rateLimit(30, 10)    // each rotate re-renders a thumbnail
-	lookupLimit := rateLimit(90, 30)    // PropertyOS DB / FYXT lookups
-	upload := a.uploads.limit           // bounded concurrent upload processing
+	syncLimit := rateLimit(30, 10)   // offline inspection sync (large JSON bodies)
+	rotateLimit := rateLimit(30, 10) // each rotate re-renders a thumbnail
+	lookupLimit := rateLimit(90, 30) // PropertyOS DB / FYXT lookups
+	upload := a.uploads.limit        // bounded concurrent upload processing
 	staffDelete := a.requireStaff("Deleting")
 	staffAdmin := a.requireStaff("Admin")
 
@@ -205,7 +207,7 @@ func (a *App) registerRoutes(e *echo.Echo) {
 	e.POST("/api/inspections/create", a.CreateInspectionHandler)
 	e.POST("/api/inspections/:id/share", a.GenerateShareLink)
 	e.POST("/api/inspections/submit", a.SubmitInspectionHandler, syncLimit) // JSON — offline sync single submission
-	e.POST("/api/inspections/sync", a.BatchSyncHandler, syncLimit, upload) // JSON — offline sync batch (idempotent)
+	e.POST("/api/inspections/sync", a.BatchSyncHandler, syncLimit, upload)  // JSON — offline sync batch (idempotent)
 	e.POST("/api/inspections/:id/item/:itemId/status", a.UpdateItemStatusHandler)
 	e.POST("/api/inspections/:id/complete", a.CompleteInspectionHandler)
 	e.POST("/api/inspections/:id/reopen", a.ReopenInspectionHandler)
@@ -233,11 +235,11 @@ func (a *App) registerRoutes(e *echo.Echo) {
 	e.GET("/api/inspections/photos/:id/thumb", a.ServeInspectionPhotoThumb)
 
 	// Inspection Flow API (JSON — for inspector UI + IndexedDB offline cache)
-	e.GET("/api/inspections/filter", a.FilterInspectionsHTML)     // HTMX — filter inspection list by property
+	e.GET("/api/inspections/filter", a.FilterInspectionsHTML) // HTMX — filter inspection list by property
 	e.GET("/api/inspections/properties", a.ListProperties)
-	e.GET("/api/inspections/properties/search", a.SearchPropertiesHTML) // HTMX — returns HTML fragment
+	e.GET("/api/inspections/properties/search", a.SearchPropertiesHTML)                               // HTMX — returns HTML fragment
 	e.GET("/api/inspections/properties/:id", a.GetPropertyDetail, a.requireStaff("Property details")) // raw PropertyOS building incl. rent roll
-	e.GET("/api/inspections/properties/:id/units", a.GetPropertyUnitsHTML, lookupLimit) // HTMX — returns HTML <option> fragment
+	e.GET("/api/inspections/properties/:id/units", a.GetPropertyUnitsHTML, lookupLimit)               // HTMX — returns HTML <option> fragment
 	e.GET("/api/inspections/templates", a.ListAvailableTemplates)
 	e.GET("/api/inspections/templates/:id", a.GetTemplateChecklist)
 	e.GET("/api/inspections/templates/:id/preview", a.GetTemplatePreviewHTML) // HTMX — template section/item preview
@@ -371,13 +373,15 @@ func main() {
 	e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
 		LogRemoteIP: true, LogMethod: true, LogURI: true, LogStatus: true, LogLatency: true, LogError: true,
 		HandleError: true,
+		// The container health check hits /api/health every 30 s; keep it out of the log.
+		Skipper: func(c echo.Context) bool { return c.Request().URL.Path == "/api/health" },
 		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
 			fmt.Printf("%s %s %s %s %d %s\n", v.StartTime.UTC().Format(time.RFC3339), v.RemoteIP, v.Method, v.URI, v.Status, v.Latency.Round(time.Microsecond))
 			return nil
 		},
 	}))
 	e.Use(middleware.Recover())
-	e.Use(securityHeaders)
+	e.Use(securityHeaders(cfg.CSPExtraOrigins))
 	e.Use(middleware.BodyLimit(fmt.Sprintf("%dM", cfg.MaxUploadMB)))
 	// Every state-changing request, per client IP. PropertyOS's server-to-server
 	// ingest is token-gated and exempt.
@@ -448,7 +452,7 @@ func logEffectiveConfig(cfg Config, staff *StaffAuth) {
 		cfg.BaseURL, cfg.StoragePath, cfg.ThumbPath, cfg.MaxUploadMB, cfg.Port)
 	log.Printf("config: propertyos_url=%q propertyos_token=%s pos_db=%s ingest_token=%s fyxt_api_key=%s",
 		cfg.PropertyOSURL, set(cfg.PropertyOSToken), set(cfg.POSDatabaseURL), set(cfg.IngestToken), set(cfg.FyxtAPIKey))
-	log.Printf("config: staff_signin=%v team=%q auds=%d allowlist=%d trusted_proxies=%q upload_slots=%d decode_budget_mp=%d thumb_workers=%d",
+	log.Printf("config: staff_signin=%v team=%q auds=%d allowlist=%d trusted_proxies=%q upload_slots=%d decode_budget_mp=%d thumb_workers=%d csp_extra=%q",
 		staff.Configured(), cfg.CFAccessTeamDomain, len(cfg.CFAccessAUD), len(cfg.StaffEmails),
-		cfg.TrustedProxies, cfg.UploadConcurrency, cfg.DecodeBudgetMP, cfg.ThumbWorkers)
+		cfg.TrustedProxies, cfg.UploadConcurrency, cfg.DecodeBudgetMP, cfg.ThumbWorkers, strings.Join(cfg.CSPExtraOrigins, " "))
 }
