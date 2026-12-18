@@ -335,9 +335,9 @@ func (a *App) FilterInspectionsHTML(c echo.Context) error {
 		<a href="/inspection/%d" class="flex items-center gap-4 px-5 py-4 bg-white hover:bg-gray-50 transition-colors no-underline text-inherit">
 			<div class="w-14 h-14 min-w-[3.5rem] rounded-lg flex items-center justify-center flex-shrink-0 %s">%s</div>
 			<div class="flex-1 min-w-0">
-				<div class="text-[17px] font-bold text-duke-dark leading-snug">%s</div>
-				<div class="text-sm text-gray-500 leading-snug">%s</div>
-				<div class="text-xs text-gray-400 mt-0.5">%s%s</div>
+				<div class="text-[17px] font-bold text-duke-dark leading-snug truncate">%s</div>
+				<div class="text-sm text-gray-500 leading-snug truncate">%s</div>
+				<div class="text-xs text-gray-400 mt-0.5 truncate">%s%s</div>
 			</div>
 			<div class="flex-shrink-0 text-center w-16">
 				<div class="text-[11px] text-gray-500 uppercase tracking-wide">Done</div>
