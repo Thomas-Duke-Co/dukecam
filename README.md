@@ -17,6 +17,7 @@ Built for field crews who need to quickly capture, organize, and share job site 
 - **Image auto-orientation** — EXIF orientation is applied server-side so photos always display correctly.
 - **Lightbox with rotation** — browse photos with arrow keys or swipe on mobile. Rotate incorrectly-oriented photos with one tap. Rotation is stored, not burned in: originals are never modified.
 - **PWA installable** — add to home screen on iOS/Android for a native app feel.
+- **Leaderboard** — the footer of the home and project pages ranks who uploaded the most photos (project + inspection photos), for the last 30 days or all time, and highlights you. A typed-in name only counts if it matches someone on the Workers list, and switching a worker off in `/admin` hides that name (to hide any other name, add it as a worker and switch it off). It never appears on client-facing share pages.
 
 ## iPhone app
 
@@ -181,6 +182,7 @@ Tables and migrations are applied automatically on start.
 | `PATCH` | `/api/photo/:id` | anyone | Update caption and tag |
 | `POST` | `/api/photo/:id/rotate` | anyone | Rotate a photo (`{"direction": "cw"/"ccw"/"180"}`), non-destructive |
 | `DELETE` | `/api/photo/:id` | staff | Delete a photo |
+| `GET` | `/api/leaderboard?period=30d\|all&me=<name>` | anyone | Who uploaded the most photos (JSON; an HTML fragment for htmx) |
 | `GET` | `/api/session` | anyone | `{"staff": true, "email": ...}` or `{"staff": false}` |
 | `GET` | `/staff/login?next=/p/x` | — | Staff sign-in, then back to `next` |
 | `POST` | `/api/admin/project` | staff | Create a project |

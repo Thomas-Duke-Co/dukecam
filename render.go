@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ func NewRenderer() *Renderer {
 		"safeHTML": func(s string) template.HTML {
 			return template.HTML(s)
 		},
+		"commas": formatThousands,
 	}
 
 	r := &Renderer{templates: make(map[string]*template.Template)}
@@ -174,4 +176,20 @@ func (r *Renderer) RenderFragment(w io.Writer, name string, data interface{}) er
 		}
 	}
 	return fmt.Errorf("fragment %q not found", name)
+}
+
+// formatThousands writes n with thousands separators: 5658 -> "5,658".
+func formatThousands(n int) string {
+	s := strconv.Itoa(n)
+	neg := strings.HasPrefix(s, "-")
+	if neg {
+		s = s[1:]
+	}
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	if neg {
+		s = "-" + s
+	}
+	return s
 }
