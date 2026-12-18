@@ -38,11 +38,11 @@
             <div class="text-base sm:text-[17px] font-bold text-duke-dark leading-snug line-clamp-2 break-words">{{$ps.Project.Name}}</div>
             {{with deref $ps.Project.Address}}<div class="text-sm text-gray-500 leading-snug truncate">{{.}}</div>{{end}}
             <!-- Phones: photos + team on one line here (the side columns don't fit) -->
-            <div class="sm:hidden flex items-center gap-2 mt-1 text-xs text-gray-500">
+            <div class="sm:hidden flex flex-wrap items-center gap-x-2 gap-y-1 mt-1 text-xs text-gray-500">
                 <span class="whitespace-nowrap"><span class="font-bold text-duke-dark">{{commas $ps.PhotoCount}}</span> {{if eq $ps.PhotoCount 1}}photo{{else}}photos{{end}}</span>
                 {{if $ps.RecentWorkers}}
-                <span class="flex -space-x-1.5">
-                    {{range $ps.RecentWorkers}}<span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-duke-teal text-white text-[10px] font-bold ring-2 ring-white" title="{{.}}">{{initials .}}</span>{{end}}
+                <span class="flex gap-0.5">
+                    {{range $ps.RecentWorkers}}<span class="inline-flex items-center justify-center w-6 h-6 rounded-full bg-duke-teal text-white text-[10px] font-bold" title="{{.}}">{{initials .}}</span>{{end}}
                 </span>
                 {{end}}
             </div>
