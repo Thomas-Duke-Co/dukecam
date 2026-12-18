@@ -477,3 +477,24 @@ func TestSecurityHeadersCSPAndNoindex(t *testing.T) {
 		t.Errorf("default CSP changed: %s", plain)
 	}
 }
+
+// A stored file in a format outside the allowlist (a TIFF named .jpg, from
+// before the upload gate) is never handed to a decoder.
+func TestStoredTIFFIsNotDecoded(t *testing.T) {
+	dir := t.TempDir()
+	var tif bytes.Buffer
+	if err := imaging.Encode(&tif, image.NewNRGBA(image.Rect(0, 0, 8, 8)), imaging.TIFF); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(dir, "old-upload.jpg")
+	if err := os.WriteFile(src, tif.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := renderThumbFile(context.Background(), src, filepath.Join(dir, "t.jpg"), 0)
+	if err == nil || !strings.Contains(err.Error(), "unsupported stored format") {
+		t.Fatalf("want unsupported-format error, got %v", err)
+	}
+	if _, uerr := inspectImage(tif.Bytes(), 50<<20); uerr == nil || uerr.Status != http.StatusUnsupportedMediaType {
+		t.Errorf("TIFF upload must be refused with 415, got %v", uerr)
+	}
+}
