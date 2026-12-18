@@ -1,5 +1,5 @@
 /**
- * DukeCam Service Worker v2.4.0
+ * DukeCam Service Worker v2.4.1
  *
  * Full offline PWA support:
  * - Precaches app shell (JS, CSS, icons, key pages)
@@ -12,7 +12,7 @@
  *   Web Locks keep the SW and open tabs from working the same queue at once.
  */
 
-const SW_VERSION = '2.4.0';
+const SW_VERSION = '2.4.1';
 const CACHE_NAME = `dukecam-v${SW_VERSION}`;
 
 // Script URLs carry an explicit version query. The templates use exactly these
@@ -78,6 +78,11 @@ self.addEventListener('fetch', (event) => {
 
     // Skip non-GET requests (POST uploads, HTMX mutations, etc.)
     if (request.method !== 'GET') return;
+
+    // Only this site's requests. Anything else (e.g. an analytics script the
+    // CDN injects) goes straight to the network: the worker shouldn't cache it,
+    // and the worker's own Content-Security-Policy would block the fetch.
+    if (url.origin !== self.location.origin) return;
 
     // Skip API calls — these should always go to network
     // (inspection sync, photo upload, health check, etc.)
