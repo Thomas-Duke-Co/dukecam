@@ -442,3 +442,38 @@ func TestHEICKeepsEXIFAndOrientation(t *testing.T) {
 		t.Error("converted JPEG lost GPS / capture time")
 	}
 }
+
+// ─── Page headers ────────────────────────────────────────────────
+
+// Extra origins (an analytics script the CDN injects) are allowed to load and
+// report; malformed entries can't widen or break the policy.
+func TestSecurityHeadersCSPAndNoindex(t *testing.T) {
+	mw := securityHeaders([]string{"https://analytics.example.com/", "javascript:alert(1)",
+		"https://evil.example; script-src *", "http://plain.example", " "})
+	rec := httptest.NewRecorder()
+	c := echo.New().NewContext(httptest.NewRequest(http.MethodGet, "/", nil), rec)
+	if err := mw(func(c echo.Context) error { return c.NoContent(204) })(c); err != nil {
+		t.Fatal(err)
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	for _, want := range []string{
+		"script-src 'self' 'unsafe-inline' 'unsafe-eval' https://analytics.example.com;",
+		"connect-src 'self' https://analytics.example.com;",
+		"frame-ancestors 'self'",
+	} {
+		if !strings.Contains(csp, want) {
+			t.Errorf("CSP missing %q:\n%s", want, csp)
+		}
+	}
+	for _, bad := range []string{"javascript:", "evil.example", "plain.example", "script-src *"} {
+		if strings.Contains(csp, bad) {
+			t.Errorf("CSP must not contain %q:\n%s", bad, csp)
+		}
+	}
+	if got := rec.Header().Get("X-Robots-Tag"); got != "noindex, nofollow" {
+		t.Errorf("X-Robots-Tag = %q", got)
+	}
+	if plain := pageCSP(nil); !strings.Contains(plain, "script-src 'self' 'unsafe-inline' 'unsafe-eval';") {
+		t.Errorf("default CSP changed: %s", plain)
+	}
+}

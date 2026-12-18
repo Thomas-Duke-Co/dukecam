@@ -40,7 +40,8 @@ type Config struct {
 	StaffEmails        []string // optional allowlist: emails or @domains
 	DisableStaffAuth   bool     // DISABLE_STAFF_AUTH=true: everyone is staff (local dev only)
 
-	TrustedProxies    string // peers whose CF-Connecting-IP header is trusted (tunnel host)
+	TrustedProxies    string   // peers whose CF-Connecting-IP header is trusted (tunnel host)
+	CSPExtraOrigins   []string // extra script/connect origins, e.g. an analytics host your CDN injects
 	UploadConcurrency int    // uploads processed at once (each may hold a 50 MB file)
 	DecodeBudgetMP    int64  // megapixels decoded at once across the process
 	ThumbWorkers      int
@@ -98,6 +99,7 @@ func loadConfig() Config {
 		DisableStaffAuth:   strings.EqualFold(getEnv("DISABLE_STAFF_AUTH", ""), "true"),
 
 		TrustedProxies:    getEnv("TRUSTED_PROXIES", ""),
+		CSPExtraOrigins:   splitList(getEnv("CSP_EXTRA_ORIGINS", "")),
 		UploadConcurrency: envInt("UPLOAD_CONCURRENCY", 4),
 		DecodeBudgetMP:    int64(envInt("DECODE_BUDGET_MP", 64)),
 		ThumbWorkers:      envInt("THUMB_WORKERS", 2),
@@ -371,13 +373,15 @@ func main() {
 	e.Use(middleware.RequestLoggerWithConfig(middleware.RequestLoggerConfig{
 		LogRemoteIP: true, LogMethod: true, LogURI: true, LogStatus: true, LogLatency: true, LogError: true,
 		HandleError: true,
+		// The container health check hits /api/health every 30 s; keep it out of the log.
+		Skipper: func(c echo.Context) bool { return c.Request().URL.Path == "/api/health" },
 		LogValuesFunc: func(c echo.Context, v middleware.RequestLoggerValues) error {
 			fmt.Printf("%s %s %s %s %d %s\n", v.StartTime.UTC().Format(time.RFC3339), v.RemoteIP, v.Method, v.URI, v.Status, v.Latency.Round(time.Microsecond))
 			return nil
 		},
 	}))
 	e.Use(middleware.Recover())
-	e.Use(securityHeaders)
+	e.Use(securityHeaders(cfg.CSPExtraOrigins))
 	e.Use(middleware.BodyLimit(fmt.Sprintf("%dM", cfg.MaxUploadMB)))
 	// Every state-changing request, per client IP. PropertyOS's server-to-server
 	// ingest is token-gated and exempt.
@@ -448,7 +452,7 @@ func logEffectiveConfig(cfg Config, staff *StaffAuth) {
 		cfg.BaseURL, cfg.StoragePath, cfg.ThumbPath, cfg.MaxUploadMB, cfg.Port)
 	log.Printf("config: propertyos_url=%q propertyos_token=%s pos_db=%s ingest_token=%s fyxt_api_key=%s",
 		cfg.PropertyOSURL, set(cfg.PropertyOSToken), set(cfg.POSDatabaseURL), set(cfg.IngestToken), set(cfg.FyxtAPIKey))
-	log.Printf("config: staff_signin=%v team=%q auds=%d allowlist=%d trusted_proxies=%q upload_slots=%d decode_budget_mp=%d thumb_workers=%d",
+	log.Printf("config: staff_signin=%v team=%q auds=%d allowlist=%d trusted_proxies=%q upload_slots=%d decode_budget_mp=%d thumb_workers=%d csp_extra=%q",
 		staff.Configured(), cfg.CFAccessTeamDomain, len(cfg.CFAccessAUD), len(cfg.StaffEmails),
-		cfg.TrustedProxies, cfg.UploadConcurrency, cfg.DecodeBudgetMP, cfg.ThumbWorkers)
+		cfg.TrustedProxies, cfg.UploadConcurrency, cfg.DecodeBudgetMP, cfg.ThumbWorkers, strings.Join(cfg.CSPExtraOrigins, " "))
 }
