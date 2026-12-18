@@ -1,10 +1,10 @@
 package main
 
 import (
-	"html"
-	"html/template"
 	"context"
 	"fmt"
+	"html"
+	"html/template"
 	"log"
 	"net/http"
 	"strconv"

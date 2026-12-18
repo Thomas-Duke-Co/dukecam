@@ -24,9 +24,9 @@ const (
 	// Shipped in FYXT's own web app as x-secret-key. Not a per-tenant secret.
 	fyxtSecretDefault = "9SkRULOGmNEXIvAw1Mep8DdmMvWmHTIJ"
 
-	fyxtCategoryOther    = "d7de984c-7cf2-4aa6-8044-bd763e6040ad"
-	fyxtServiceInspect   = "581ff3e4-d632-4799-94f6-89e4087e0cea"
-	fyxtStageCancelled   = "5d8b6cf5-aa92-4198-8e5a-5a30223596b3"
+	fyxtCategoryOther  = "d7de984c-7cf2-4aa6-8044-bd763e6040ad"
+	fyxtServiceInspect = "581ff3e4-d632-4799-94f6-89e4087e0cea"
+	fyxtStageCancelled = "5d8b6cf5-aa92-4198-8e5a-5a30223596b3"
 )
 
 var fyxtPriorityID = map[string]string{
@@ -117,19 +117,19 @@ func (c *fyxtAppClient) CreateJob(ctx context.Context, job fyxtAppJob) (int, err
 		service = fyxtServiceInspect
 	}
 	payload := map[string]any{
-		"type":             kind,
-		"request_type":     reqType,
-		"property":         job.PropertyID,
-		"category":         category,
-		"service_type":     service,
-		"priority":         pri,
-		"target_date":      due,
-		"issue_type":       job.Title,
-		"description":      job.Description,
-		"responsible":      "Manager",
-		"source":           "In System",
-		"skip_site_visit":  true,
-		"skip_bid":         true,
+		"type":              kind,
+		"request_type":      reqType,
+		"property":          job.PropertyID,
+		"category":          category,
+		"service_type":      service,
+		"priority":          pri,
+		"target_date":       due,
+		"issue_type":        job.Title,
+		"description":       job.Description,
+		"responsible":       "Manager",
+		"source":            "In System",
+		"skip_site_visit":   true,
+		"skip_bid":          true,
 		"notify_tenant":     false,
 		"tenant_notify_job": false,
 		"address":           job.Address,

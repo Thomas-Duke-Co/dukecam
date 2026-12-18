@@ -42,8 +42,8 @@ type Config struct {
 
 	TrustedProxies    string   // peers whose CF-Connecting-IP header is trusted (tunnel host)
 	CSPExtraOrigins   []string // extra script/connect origins, e.g. an analytics host your CDN injects
-	UploadConcurrency int    // uploads processed at once (each may hold a 50 MB file)
-	DecodeBudgetMP    int64  // megapixels decoded at once across the process
+	UploadConcurrency int      // uploads processed at once (each may hold a 50 MB file)
+	DecodeBudgetMP    int64    // megapixels decoded at once across the process
 	ThumbWorkers      int
 }
 
@@ -78,12 +78,12 @@ func loadConfig() Config {
 		maxMB = v
 	}
 	return Config{
-		DatabaseURL: getEnv("DATABASE_URL", "postgres://trevor@localhost:5432/dukecam"),
-		StoragePath: getEnv("STORAGE_PATH", "/data/photos"),
-		ThumbPath:   getEnv("THUMB_PATH", "/data/thumbs"),
-		BaseURL:     getEnv("BASE_URL", "https://dukecam.thomasduke.io"),
-		MaxUploadMB: maxMB,
-		Port:        port,
+		DatabaseURL:     getEnv("DATABASE_URL", "postgres://trevor@localhost:5432/dukecam"),
+		StoragePath:     getEnv("STORAGE_PATH", "/data/photos"),
+		ThumbPath:       getEnv("THUMB_PATH", "/data/thumbs"),
+		BaseURL:         getEnv("BASE_URL", "https://dukecam.thomasduke.io"),
+		MaxUploadMB:     maxMB,
+		Port:            port,
 		FyxtURL:         getEnv("FYXT_URL", "https://open.apifyxt.com"),
 		FyxtAPIKey:      getEnv("FYXT_API_KEY", ""),
 		FyxtSchema:      getEnv("FYXT_SCHEMA", "thomasduke"),
@@ -137,10 +137,10 @@ func getEnv(key, fallback string) string {
 func (a *App) registerRoutes(e *echo.Echo) {
 	// Per-IP limits on top of the global write limit (see main): the costly
 	// endpoints get their own, tighter budgets.
-	syncLimit := rateLimit(30, 10)      // offline inspection sync (large JSON bodies)
-	rotateLimit := rateLimit(30, 10)    // each rotate re-renders a thumbnail
-	lookupLimit := rateLimit(90, 30)    // PropertyOS DB / FYXT lookups
-	upload := a.uploads.limit           // bounded concurrent upload processing
+	syncLimit := rateLimit(30, 10)   // offline inspection sync (large JSON bodies)
+	rotateLimit := rateLimit(30, 10) // each rotate re-renders a thumbnail
+	lookupLimit := rateLimit(90, 30) // PropertyOS DB / FYXT lookups
+	upload := a.uploads.limit        // bounded concurrent upload processing
 	staffDelete := a.requireStaff("Deleting")
 	staffAdmin := a.requireStaff("Admin")
 
@@ -207,7 +207,7 @@ func (a *App) registerRoutes(e *echo.Echo) {
 	e.POST("/api/inspections/create", a.CreateInspectionHandler)
 	e.POST("/api/inspections/:id/share", a.GenerateShareLink)
 	e.POST("/api/inspections/submit", a.SubmitInspectionHandler, syncLimit) // JSON — offline sync single submission
-	e.POST("/api/inspections/sync", a.BatchSyncHandler, syncLimit, upload) // JSON — offline sync batch (idempotent)
+	e.POST("/api/inspections/sync", a.BatchSyncHandler, syncLimit, upload)  // JSON — offline sync batch (idempotent)
 	e.POST("/api/inspections/:id/item/:itemId/status", a.UpdateItemStatusHandler)
 	e.POST("/api/inspections/:id/complete", a.CompleteInspectionHandler)
 	e.POST("/api/inspections/:id/reopen", a.ReopenInspectionHandler)
@@ -235,11 +235,11 @@ func (a *App) registerRoutes(e *echo.Echo) {
 	e.GET("/api/inspections/photos/:id/thumb", a.ServeInspectionPhotoThumb)
 
 	// Inspection Flow API (JSON — for inspector UI + IndexedDB offline cache)
-	e.GET("/api/inspections/filter", a.FilterInspectionsHTML)     // HTMX — filter inspection list by property
+	e.GET("/api/inspections/filter", a.FilterInspectionsHTML) // HTMX — filter inspection list by property
 	e.GET("/api/inspections/properties", a.ListProperties)
-	e.GET("/api/inspections/properties/search", a.SearchPropertiesHTML) // HTMX — returns HTML fragment
+	e.GET("/api/inspections/properties/search", a.SearchPropertiesHTML)                               // HTMX — returns HTML fragment
 	e.GET("/api/inspections/properties/:id", a.GetPropertyDetail, a.requireStaff("Property details")) // raw PropertyOS building incl. rent roll
-	e.GET("/api/inspections/properties/:id/units", a.GetPropertyUnitsHTML, lookupLimit) // HTMX — returns HTML <option> fragment
+	e.GET("/api/inspections/properties/:id/units", a.GetPropertyUnitsHTML, lookupLimit)               // HTMX — returns HTML <option> fragment
 	e.GET("/api/inspections/templates", a.ListAvailableTemplates)
 	e.GET("/api/inspections/templates/:id", a.GetTemplateChecklist)
 	e.GET("/api/inspections/templates/:id/preview", a.GetTemplatePreviewHTML) // HTMX — template section/item preview

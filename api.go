@@ -634,4 +634,3 @@ func renderFragment(c echo.Context, name string, data interface{}) error {
 	}
 	return c.HTML(http.StatusOK, buf.String())
 }
-

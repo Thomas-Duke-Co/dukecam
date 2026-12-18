@@ -12,7 +12,7 @@ import (
 type InspectionPhoto struct {
 	ID           int       `json:"id"`
 	InspectionID int       `json:"inspection_id"`
-	ItemID       *int      `json:"item_id,omitempty"`    // template item ID (null = general inspection photo)
+	ItemID       *int      `json:"item_id,omitempty"`       // template item ID (null = general inspection photo)
 	AdhocItemID  *int      `json:"adhoc_item_id,omitempty"` // adhoc item ID (null = not an adhoc item photo)
 	Filename     string    `json:"filename"`
 	StoragePath  string    `json:"storage_path"`
@@ -30,12 +30,12 @@ type InspectionPhoto struct {
 
 // InspectionListItem is a detailed view for listing inspections with photo counts (API use).
 type InspectionListItem struct {
-	Inspection  Inspection `json:"inspection"`
-	TemplateName *string   `json:"template_name,omitempty"`
-	TotalItems  int        `json:"total_items"`
-	CompletedItems int     `json:"completed_items"`
-	PhotoCount  int        `json:"photo_count"`
-	ProgressPct int        `json:"progress_pct"`
+	Inspection     Inspection `json:"inspection"`
+	TemplateName   *string    `json:"template_name,omitempty"`
+	TotalItems     int        `json:"total_items"`
+	CompletedItems int        `json:"completed_items"`
+	PhotoCount     int        `json:"photo_count"`
+	ProgressPct    int        `json:"progress_pct"`
 }
 
 // ─── Inspection Photos Table ───────────────────────────────────
@@ -492,8 +492,8 @@ func (db *DB) GetAdhocPhotoCountsByInspection(ctx context.Context, inspectionID 
 // batch-inserted as part of a completed inspection save. The file should
 // already be written to storage before calling SaveCompletedInspection.
 type InspectionPhotoRecord struct {
-	ItemID      *int     `json:"item_id,omitempty"`       // template item link (nil = general photo)
-	AdhocIndex  *int     `json:"adhoc_index,omitempty"`   // index into AdhocItems for linking after insert
+	ItemID      *int     `json:"item_id,omitempty"`     // template item link (nil = general photo)
+	AdhocIndex  *int     `json:"adhoc_index,omitempty"` // index into AdhocItems for linking after insert
 	Filename    string   `json:"filename"`
 	StoragePath string   `json:"storage_path"`
 	ThumbPath   *string  `json:"thumb_path,omitempty"`

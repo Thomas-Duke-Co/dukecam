@@ -11,22 +11,22 @@ import (
 
 // InspectionTemplate is a reusable checklist blueprint (e.g. "Move-In Inspection", "Annual Property Review").
 type InspectionTemplate struct {
-	ID          int        `json:"id"`
-	Name        string     `json:"name"`
-	Description *string    `json:"description,omitempty"`
-	Active      bool       `json:"active"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID          int                          `json:"id"`
+	Name        string                       `json:"name"`
+	Description *string                      `json:"description,omitempty"`
+	Active      bool                         `json:"active"`
+	CreatedAt   time.Time                    `json:"created_at"`
+	UpdatedAt   time.Time                    `json:"updated_at"`
 	Categories  []InspectionTemplateCategory `json:"categories,omitempty"`
 }
 
 // InspectionTemplateCategory groups related checklist items within a template (e.g. "Kitchen", "HVAC", "Exterior").
 type InspectionTemplateCategory struct {
-	ID         int       `json:"id"`
-	TemplateID int       `json:"template_id"`
-	Name       string    `json:"name"`
-	SortOrder  int       `json:"sort_order"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID         int                      `json:"id"`
+	TemplateID int                      `json:"template_id"`
+	Name       string                   `json:"name"`
+	SortOrder  int                      `json:"sort_order"`
+	CreatedAt  time.Time                `json:"created_at"`
 	Items      []InspectionTemplateItem `json:"items,omitempty"`
 }
 
@@ -88,11 +88,11 @@ func (db *DB) CreateInspectionTables(ctx context.Context) error {
 
 // ActiveInspectionTemplate is returned to inspectors when choosing a template to start.
 type ActiveInspectionTemplate struct {
-	ID            int    `json:"id"`
-	Name          string `json:"name"`
+	ID            int     `json:"id"`
+	Name          string  `json:"name"`
 	Description   *string `json:"description,omitempty"`
-	CategoryCount int    `json:"category_count"`
-	ItemCount     int    `json:"item_count"`
+	CategoryCount int     `json:"category_count"`
+	ItemCount     int     `json:"item_count"`
 }
 
 // ListActiveInspectionTemplates returns only active templates with category/item counts.

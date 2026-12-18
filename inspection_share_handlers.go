@@ -1,10 +1,10 @@
 package main
 
 import (
-	neturl "net/url"
 	"fmt"
 	"log"
 	"net/http"
+	neturl "net/url"
 	"strconv"
 	"strings"
 

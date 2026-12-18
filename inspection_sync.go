@@ -25,39 +25,39 @@ type SyncRequest struct {
 
 // SyncInspection is a single queued inspection with a client-generated UUID for idempotency.
 type SyncInspection struct {
-	ClientID      string                    `json:"client_id"`      // UUID from IndexedDB — used for idempotency
-	TemplateID    *int                      `json:"template_id,omitempty"`
-	PropertyID    int                       `json:"property_id"`
-	PropertyName  string                    `json:"property_name"`
-	BuildingID    *int                      `json:"building_id,omitempty"`
-	UnitID        *int                      `json:"unit_id,omitempty"`
-	InspectorID   *string                   `json:"inspector_id,omitempty"`
-	InspectorName string                    `json:"inspector_name"`
-	Notes         *string                   `json:"notes,omitempty"`
-	Responses     []SyncItemResponse        `json:"responses"`
-	AdhocItems    []AdhocItemSubmission     `json:"adhoc_items,omitempty"`
-	Photos        []SyncPhoto               `json:"photos,omitempty"`
-	Complete      bool                      `json:"complete"`
-	CreatedAt     *time.Time                `json:"created_at,omitempty"` // original offline timestamp
+	ClientID      string                `json:"client_id"` // UUID from IndexedDB — used for idempotency
+	TemplateID    *int                  `json:"template_id,omitempty"`
+	PropertyID    int                   `json:"property_id"`
+	PropertyName  string                `json:"property_name"`
+	BuildingID    *int                  `json:"building_id,omitempty"`
+	UnitID        *int                  `json:"unit_id,omitempty"`
+	InspectorID   *string               `json:"inspector_id,omitempty"`
+	InspectorName string                `json:"inspector_name"`
+	Notes         *string               `json:"notes,omitempty"`
+	Responses     []SyncItemResponse    `json:"responses"`
+	AdhocItems    []AdhocItemSubmission `json:"adhoc_items,omitempty"`
+	Photos        []SyncPhoto           `json:"photos,omitempty"`
+	Complete      bool                  `json:"complete"`
+	CreatedAt     *time.Time            `json:"created_at,omitempty"` // original offline timestamp
 }
 
 // SyncItemResponse is a checklist item response within a sync payload.
 type SyncItemResponse struct {
-	ItemID int        `json:"item_id"`
-	Status ItemStatus `json:"status"`
-	Notes  *string    `json:"notes,omitempty"`
+	ItemID int         `json:"item_id"`
+	Status ItemStatus  `json:"status"`
+	Notes  *string     `json:"notes,omitempty"`
 	Photos []SyncPhoto `json:"photos,omitempty"` // inline photos for this specific item
 }
 
 // SyncPhoto is a base64-encoded photo included in the sync payload.
 type SyncPhoto struct {
-	ClientPhotoID string  `json:"client_photo_id,omitempty"` // client-side photo UUID
-	ItemID        *int    `json:"item_id,omitempty"`         // template item (nil = general inspection photo)
-	AdhocIndex    *int    `json:"adhoc_index,omitempty"`     // index into adhoc_items array (for linking after insert)
-	Filename      string  `json:"filename"`
-	ContentType   string  `json:"content_type"`
-	DataBase64    string  `json:"data_base64"`
-	Caption       *string `json:"caption,omitempty"`
+	ClientPhotoID string   `json:"client_photo_id,omitempty"` // client-side photo UUID
+	ItemID        *int     `json:"item_id,omitempty"`         // template item (nil = general inspection photo)
+	AdhocIndex    *int     `json:"adhoc_index,omitempty"`     // index into adhoc_items array (for linking after insert)
+	Filename      string   `json:"filename"`
+	ContentType   string   `json:"content_type"`
+	DataBase64    string   `json:"data_base64"`
+	Caption       *string  `json:"caption,omitempty"`
 	Lat           *float64 `json:"lat,omitempty"`
 	Lng           *float64 `json:"lng,omitempty"`
 }

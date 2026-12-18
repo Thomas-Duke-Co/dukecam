@@ -73,10 +73,10 @@ type FyxtClient struct {
 	httpClient *http.Client
 	cacheTTL   time.Duration
 
-	mu        sync.RWMutex
-	users     []FyxtUser
-	userMap   map[string]FyxtUser // keyed by ID
-	cachedAt  time.Time
+	mu       sync.RWMutex
+	users    []FyxtUser
+	userMap  map[string]FyxtUser // keyed by ID
+	cachedAt time.Time
 }
 
 // NewFyxtClient creates a Fyxt API client with sensible defaults.
@@ -286,4 +286,3 @@ type FyxtUnit struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
-
