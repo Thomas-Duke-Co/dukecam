@@ -85,6 +85,8 @@
 
     {{template "content" .}}
 
+    {{template "footer" .}}
+
     <!-- Global Offline Banner -->
     <div id="offline-banner" class="fixed top-[52px] left-0 right-0 z-[60] bg-red-600 text-white text-xs font-semibold text-center py-1.5 px-4 hidden transition-all duration-300"
          style="transform: translateY(-100%);">
@@ -332,7 +334,19 @@
 
         // Staff-only actions (hx-delete on inspection photos / ad-hoc items, ...)
         // come back 403 + X-Staff-Login when not signed in.
+        // Requests from inside [data-quiet-errors] (e.g. the leaderboard footer)
+        // fail silently: the box just hides, no toast.
+        function quietFailure(evt) {
+            var elt = evt.detail && evt.detail.elt;
+            var box = elt && elt.closest ? elt.closest('[data-quiet-errors]') : null;
+            if (!box) return false;
+            box.classList.add('hidden');
+            evt.detail.dukecamHandled = true;
+            return true;
+        }
+
         document.addEventListener('htmx:responseError', function(evt) {
+            if (quietFailure(evt)) return;
             var xhr = evt.detail && evt.detail.xhr;
             if (!xhr || evt.detail.dukecamHandled) return;
             if (xhr.status === 403 && xhr.getResponseHeader('X-Staff-Login')) {
@@ -347,6 +361,7 @@
         });
 
         document.addEventListener('htmx:sendError', function(evt) {
+            if (quietFailure(evt)) return;
             if (evt.detail && evt.detail.dukecamHandled) return;
             dukecamToast('Network error — check your connection and try again.', 'error');
         });
@@ -374,3 +389,29 @@
 {{define "header_right"}}{{end}}
 {{define "content"}}{{end}}
 {{define "scripts"}}{{end}}
+{{define "footer"}}{{end}}
+
+{{/* Leaderboard footer: pages opt in with {{define "footer"}}{{template "leaderboard_footer" .}}{{end}}.
+     Loads when scrolled into view; the board itself is the "leaderboard" fragment. */}}
+{{define "leaderboard_footer"}}
+<footer class="max-w-2xl mx-auto px-4 pt-8 pb-28">
+    <section id="leaderboard" data-quiet-errors aria-label="Leaderboard"
+             class="bg-white border border-gray-200 rounded-2xl shadow-sm p-4"
+             hx-get="/api/leaderboard?period=30d" hx-trigger="revealed" hx-swap="innerHTML">
+        <p class="text-xs text-gray-400">🏆 Loading leaderboard…</p>
+    </section>
+    <script>
+    (function () {
+        // The name this phone uploads under (remembered by the project page), so
+        // the board can highlight "you".
+        try {
+            var w = JSON.parse(localStorage.getItem('dukecam_worker') || 'null');
+            if (w && w.name) {
+                document.getElementById('leaderboard').setAttribute('hx-get',
+                    '/api/leaderboard?period=30d&me=' + encodeURIComponent(w.name));
+            }
+        } catch (e) { /* nothing saved */ }
+    })();
+    </script>
+</footer>
+{{end}}

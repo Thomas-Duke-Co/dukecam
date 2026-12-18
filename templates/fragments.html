@@ -32,3 +32,49 @@
     </button>
 </li>
 {{end}}
+
+{{define "leaderboard"}}
+<div class="flex items-start justify-between gap-3 mb-3">
+    <div>
+        <h2 class="text-sm font-bold text-duke-dark">🏆 Leaderboard</h2>
+        <p class="text-xs text-gray-400">Most photos uploaded</p>
+    </div>
+    <div class="flex gap-0.5 bg-gray-100 rounded-lg p-0.5 text-xs font-semibold" role="tablist" aria-label="Period">
+        <button type="button" role="tab" aria-selected="{{if eq .Period "30d"}}true{{else}}false{{end}}"
+                hx-get="{{.URL30d}}" hx-target="#leaderboard" hx-swap="innerHTML"
+                class="px-2.5 py-1 rounded-md transition-colors {{if eq .Period "30d"}}bg-white shadow-sm text-duke-dark{{else}}text-gray-500 hover:text-duke-dark{{end}}">30 days</button>
+        <button type="button" role="tab" aria-selected="{{if eq .Period "all"}}true{{else}}false{{end}}"
+                hx-get="{{.URLAll}}" hx-target="#leaderboard" hx-swap="innerHTML"
+                class="px-2.5 py-1 rounded-md transition-colors {{if eq .Period "all"}}bg-white shadow-sm text-duke-dark{{else}}text-gray-500 hover:text-duke-dark{{end}}">All time</button>
+    </div>
+</div>
+{{if .Top}}
+<ol class="space-y-2.5">
+    {{range .Top}}
+    <li class="flex items-center gap-3{{if .You}} -mx-2 px-2 py-1.5 rounded-xl bg-duke-teal/5 ring-1 ring-duke-teal/30{{end}}">
+        <span class="w-7 flex-shrink-0 text-center {{if le .Rank 3}}text-lg leading-none{{else}}text-sm font-bold text-gray-400{{end}}">{{.Badge}}</span>
+        <span class="w-8 h-8 flex-shrink-0 rounded-full bg-duke-teal text-white text-[11px] font-bold flex items-center justify-center">{{initials .Name}}</span>
+        <div class="flex-1 min-w-0">
+            <div class="flex items-baseline justify-between gap-2">
+                <span class="text-sm font-semibold text-gray-800 truncate">{{.Name}}{{if .You}} <span class="ml-1 text-[10px] font-bold uppercase tracking-wide text-duke-teal">You</span>{{end}}</span>
+                <span class="text-sm font-bold tabular-nums text-duke-dark whitespace-nowrap">{{commas .Photos}}</span>
+            </div>
+            <div class="h-1.5 mt-1 bg-gray-100 rounded-full overflow-hidden">
+                <div class="h-full bg-duke-teal rounded-full" style="width: {{.Pct}}%"></div>
+            </div>
+        </div>
+    </li>
+    {{end}}
+</ol>
+{{with .Me}}
+<div class="mt-3 pt-3 border-t border-gray-100 flex items-center gap-3 text-sm">
+    <span class="w-7 flex-shrink-0 text-center font-bold text-gray-400">{{.Badge}}</span>
+    <span class="flex-1 min-w-0 truncate"><span class="font-semibold text-gray-800">{{.Name}}</span> <span class="ml-1 text-[10px] font-bold uppercase tracking-wide text-duke-teal">You</span></span>
+    <span class="font-bold tabular-nums text-duke-dark whitespace-nowrap">{{commas .Photos}}</span>
+</div>
+{{end}}
+{{else}}
+<p class="text-sm text-gray-500 py-2">No photos {{if eq .Period "30d"}}in the last 30 days{{else}}yet{{end}}. Be the first!</p>
+{{end}}
+<p class="mt-3 text-[11px] text-gray-400">Counts project and inspection photos{{if eq .Period "30d"}} from the last 30 days{{end}}.</p>
+{{end}}

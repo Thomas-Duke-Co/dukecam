@@ -169,6 +169,7 @@ func (a *App) registerRoutes(e *echo.Echo) {
 	// API — upload returns JSON (for JS engine), admin returns HTML fragments (HTMX)
 	e.POST("/api/upload", a.UploadPhoto, upload)
 	e.GET("/api/photos/:slug", a.GetPhotos)
+	e.GET("/api/leaderboard", a.Leaderboard)
 	e.PATCH("/api/photo/:id", a.UpdatePhoto)
 	e.POST("/api/photo/:id/rotate", a.RotatePhoto, rotateLimit)
 	e.DELETE("/api/photo/:id", a.DeletePhoto, staffDelete)
